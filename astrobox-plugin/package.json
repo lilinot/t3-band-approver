@@ -1,0 +1,14 @@
+{
+  "name": "t3-band-approver-astrobox-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bundle": "node scripts/build.mjs --bundle-only",
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs --package"
+  },
+  "dependencies": {
+    "@bytecodealliance/componentize-js": "github:AstralSightStudios/ComponentizeJS#astrobox/async-func-support"
+  }
+}

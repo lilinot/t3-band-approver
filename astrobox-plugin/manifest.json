@@ -1,0 +1,15 @@
+{
+  "name": "T3 Band Approver",
+  "icon": "icon.png",
+  "version": "0.1.0",
+  "description": "通过手机端 AstroBox 连接 T3 Connect，在小米手环 10 Pro 快应用中远程查看与批阅 T3 Code 操作",
+  "author": "lilinot",
+  "website": "https://github.com/lilinot/t3-band-approver",
+  "entry": "plugin.wasm",
+  "wasi_version": 3,
+  "api_level": 4,
+  "permissions": [
+    "interconnect",
+    "notification"
+  ]
+}

@@ -1,5 +1,105 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# 小米手环表盘
+# T3 批阅（小米手环 10 Pro 快应用 + 安卓 AstroBox 插件）
 
-Created in [T3 Code](https://t3.codes).
+通过 **安卓手机版 AstroBox** 直接连通 **T3 Connect**（官方云端中继）与 **小米手环 10 Pro**，在不连接电脑蓝牙的情况下，在手腕上接收焦点通知提醒并远程批阅 T3 Code Agent 的操作（批准 / 本次会话放行 / 拒绝），与你手机上的官方 T3 软件状态实时同步。
+
+---
+
+## 一、架构总览
+
+```text
+                       ┌──▶ 安卓手机：T3 官方软件（看完整 diff / 对话）
+T3 Code 服务端 ────────┤
+(T3 Connect WSS RPC)   └──▶ 安卓手机：AstroBox + T3 Band Approver 插件 (.abp)
+                                   ⇅  [蓝牙 Interconnect + 小米焦点通知]
+                            小米手环 10 Pro：T3 批阅快应用 (.rpk)
+```
+
+* **安全分级保护**：自动识别破坏性命令（如 `rm -rf`、`git push --force`、`DROP TABLE`、`sudo`、密钥/凭据文件）与 `userOnly` 卡片，默认禁止在手环端单点批准，只允许直接拒绝或提示前往手机 T3 软件审核。
+* **焦点通知联动**：新审批到达时自动向手环推小米焦点通知；在手环或手机 T3 任意一端批完后，焦点通知自动消除。
+* **最小权限原则**：通过 T3 标准 RFC 8693 `POST /oauth/token` 仅申请 `orchestration:read orchestration:operate` 范围。
+
+---
+
+## 二、目录结构
+
+| 目录 / 文件 | 用途 |
+| :--- | :--- |
+| `watch-app/` | **小米手环 10 Pro Xiaomi Vela JS 快应用**（`designWidth: 336`，包名 `com.t3band.approver`） |
+| `astrobox-plugin/` | **安卓手机 AstroBox API Level 4 插件**（`psys-world-v4`，支持编译为 `.abp`） |
+| `shared/protocol.mjs` | 手环 ⇄ 手机插件 轻量 JSON 协议编解码 |
+| `shared/safety.mjs` | 高危命令/敏感文件拦截与风险分级规则 |
+| `scripts/pair-t3.mjs` | 命令行一键用 T3 Connect 地址 + 配对码换取最小权限 Bearer Token |
+| `dev-sim/simulator.mjs` | 本地 `336×480` 小米手环 10 Pro 交互仿真器 + Mock T3 服务端 |
+| `tests/bridge.test.mjs` | 端到端自动化测试（协议、安全拦截、T3 Effect RPC 状态机、焦点通知） |
+| `.github/workflows/build-astrobox-plugin.yml` | GitHub Actions 自动构建 `.abp` 插件包（无需本机安装 Rust） |
+
+---
+
+## 三、立刻体验（无需任何额外依赖）
+
+### 1. 运行自动化测试
+```powershell
+npm test
+```
+
+### 2. 测试插件源码打包（验证单文件捆绑）
+```powershell
+npm run bundle:plugin
+```
+
+### 3. 启动本地手环 10 Pro 仿真器
+```powershell
+npm run sim
+```
+浏览器打开 `http://127.0.0.1:4173`，即可在 `336×480` 拟真小米手环 10 Pro 屏幕上体验：
+* 派发普通命令 / 改文件 / 高危命令审批
+* 实时查看焦点通知与事件日志
+* 验证高危命令被拦截禁止手环直批
+
+---
+
+## 四、真机编译与安装到小米手环 10 Pro + 安卓手机
+
+### 步骤 1：编译并安装手环快应用（`.rpk`）
+1. 下载安装小米官方 **AIoT-IDE**（[Xiaomi Vela 开发者平台](https://iot.mi.com/vela/)）。
+2. 在 AIoT-IDE 中打开本项目的 `watch-app/` 目录。
+3. 构建生成 `.rpk` 安装包（包名为 `com.t3band.approver`）。
+4. 将 `.rpk` 发送到安卓手机，使用手机版 **AstroBox** 一键安装到 **小米手环 10 Pro**。
+
+### 步骤 2：构建并安装手机端 AstroBox 插件（`.abp`）
+
+**方式 A：用 GitHub Actions 云端打包（推荐，本机免装 Rust）**
+* 将本仓库推送到 GitHub -> 进入 **Actions -> Build AstroBox Plugin (.abp)** 手动触发 -> 下载产物 `T3-Band-Approver-0.1.0.abp`。
+
+**方式 B：在本地电脑打包（需要 Node.js 20+ 和 Rust `wasm32-wasip1`）**
+```powershell
+rustup target add wasm32-wasip1
+git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
+cd astrobox-plugin
+npm install
+npm run package
+```
+生成的 `astrobox-plugin/T3-Band-Approver-0.1.0.abp` 传到安卓手机，在手机版 **AstroBox -> 插件** 中导入并启用（允许 `interconnect` 与 `notification` 权限）。
+
+### 步骤 3：连接你的 T3 Connect 环境
+1. 在 T3 桌面端 / 手机端 / CLI 查看你的 **T3 Connect 隧道地址**（如 `https://xxxx.connect.t3.codes`），并生成一个一次性 **配对码（Pairing Code）**。
+2. 在安卓手机 AstroBox 中打开 **T3 Band Approver** 插件页：
+   * 确认已选中你的 **小米手环 10 Pro**；
+   * 填入 T3 Connect 地址与配对码，点击 **「用配对码换取 Token」**（也可以在电脑执行 `npm run pair -- https://xxxx.connect.t3.codes <配对码>` 换出 Token 后粘贴进去）；
+   * 点击 **「连接 T3 并监听」**。
+3. 在安卓系统设置中为 **AstroBox** 开启「后台运行 / 无电池优化限制」，确保切到后台后蓝牙和 WebSocket 连接稳定。
+4. 现在打开小米手环 10 Pro 上的 **「T3 批阅」** 应用，即可实时同步并批阅！
+
+---
+
+## 五、当前进度（v0.1.0 初步）
+
+- [x] 小米手环 10 Pro（`336×480`）Xiaomi Vela JS 快应用界面与互联协议
+- [x] 安卓 AstroBox API Level 4 插件（T3 Connect WSS Effect RPC + 小米焦点通知 + 高危拦截）
+- [x] 本地 `336×480` 仿真器与 5 项端到端自动化测试
+- [x] GitHub Actions 云端自动构建 `.abp` 工作流
+- [ ] 小米手环 10 Pro 真机安装 `.rpk` 与 `.abp` 联调验证
+- [ ] 根据真机实测微调字体字号、按钮手感和重连体验
+

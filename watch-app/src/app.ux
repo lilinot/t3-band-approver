@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.info('[T3Approver] QuickApp created')
+  },
+  onDestroy() {
+    console.info('[T3Approver] QuickApp destroyed')
+  }
+}
+</script>

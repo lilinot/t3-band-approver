@@ -1,0 +1,45 @@
+name: Build AstroBox Plugin (.abp)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "astrobox-plugin/**"
+      - "shared/**"
+      - ".github/workflows/build-astrobox-plugin.yml"
+
+jobs:
+  build-abp:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust with wasm32-wasip1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Fetch AstroBox WIT definitions
+        run: |
+          git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Install plugin dependencies & build .abp
+        working-directory: astrobox-plugin
+        run: |
+          npm install
+          npm run package
+
+      - name: Upload .abp artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3-Band-Approver-abp
+          path: astrobox-plugin/*.abp

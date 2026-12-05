@@ -1,0 +1,435 @@
+/**
+ * Minimal, dependency-free T3 Code Effect RPC (JSON over WebSocket) client.
+ *
+ * Matches `pingdotgg/t3code` contracts:
+ *   - Endpoint: `wss://<tunnelHost>/ws?orchestrationProtocol=2`
+ *   - Auth: `Authorization: Bearer <accessToken>`
+ *   - Token exchange: `POST /oauth/token` with RFC 8693 token-exchange grant
+ *   - RPC methods:
+ *       - `orchestration.subscribeShell`
+ *       - `orchestration.getThreadProjection`
+ *       - `orchestration.dispatchCommand` (`runtime-request.respond`)
+ */
+
+export const T3_ORCHESTRATION_PROTOCOL_VERSION = "2";
+export const T3_GRANT_TYPE_TOKEN_EXCHANGE =
+  "urn:ietf:params:oauth:grant-type:token-exchange";
+export const T3_TOKEN_TYPE_BOOTSTRAP =
+  "urn:t3:params:oauth:token-type:environment-bootstrap";
+export const T3_TOKEN_TYPE_ACCESS =
+  "urn:ietf:params:oauth:token-type:access_token";
+export const T3_APPROVER_SCOPES = "orchestration:read orchestration:operate";
+
+/**
+ * Normalize a user-supplied T3 Connect / server URL into HTTP base and WS URL.
+ * Accepts: `https://abc.connect.t3.codes`, `abc.connect.t3.codes`, `wss://...`, `http://localhost:3773`.
+ * @param {string} rawUrl
+ * @returns {{ httpBase: string, wsUrl: string }}
+ */
+export function normalizeT3Endpoints(rawUrl) {
+  let trimmed = String(rawUrl || "").trim();
+  if (!trimmed) {
+    throw new Error("请填写 T3 Connect 地址");
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  // Strip trailing slashes and any existing /ws path
+  const withoutTrailing = trimmed.replace(/\/+$/, "");
+  const httpBase = withoutTrailing
+    .replace(/^wss:\/\//i, "https://")
+    .replace(/^ws:\/\//i, "http://")
+    .replace(/\/ws(\?.*)?$/i, "");
+
+  const wsBase = httpBase
+    .replace(/^https:\/\//i, "wss://")
+    .replace(/^http:\/\//i, "ws://");
+
+  const wsUrl = `${wsBase}/ws?orchestrationProtocol=${T3_ORCHESTRATION_PROTOCOL_VERSION}`;
+  return { httpBase, wsUrl };
+}
+
+/**
+ * Exchange a one-time T3 pairing code for a scoped Bearer access token.
+ * @param {string} serverUrl
+ * @param {string} pairingCode
+ * @param {typeof fetch} [fetchFn]
+ */
+export async function exchangePairingCode(serverUrl, pairingCode, fetchFn = globalThis.fetch) {
+  if (typeof fetchFn !== "function") {
+    throw new Error("当前运行环境不支持 fetch，请改用 scripts/pair-t3.mjs 获取 Bearer Token");
+  }
+  const { httpBase } = normalizeT3Endpoints(serverUrl);
+  const code = String(pairingCode || "").trim();
+  if (!code) {
+    throw new Error("请填写配对码");
+  }
+
+  const body = new URLSearchParams({
+    grant_type: T3_GRANT_TYPE_TOKEN_EXCHANGE,
+    subject_token: code,
+    subject_token_type: T3_TOKEN_TYPE_BOOTSTRAP,
+    requested_token_type: T3_TOKEN_TYPE_ACCESS,
+    scope: T3_APPROVER_SCOPES,
+    client_label: "Mi Band 10 Pro (AstroBox)",
+    client_device_type: "mobile",
+    client_os: "android",
+  }).toString();
+
+  const res = await fetchFn(`${httpBase}/oauth/token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body,
+  });
+
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // non-json error body
+  }
+
+  if (!res.ok) {
+    const msg =
+      parsed?.message ||
+      parsed?.error_description ||
+      parsed?.reason ||
+      `HTTP ${res.status}`;
+    throw new Error(`配对换取 Token 失败: ${msg}`);
+  }
+
+  if (!parsed?.access_token) {
+    throw new Error("服务端未返回 access_token");
+  }
+
+  return {
+    accessToken: parsed.access_token,
+    tokenType: parsed.token_type || "Bearer",
+    expiresIn: parsed.expires_in,
+    scope: parsed.scope || T3_APPROVER_SCOPES,
+  };
+}
+
+/**
+ * Build an Effect RPC JSON Request frame.
+ */
+export function buildEffectRpcRequest(id, tag, payload) {
+  return JSON.stringify({
+    _tag: "Request",
+    id: String(id),
+    tag,
+    payload: payload ?? {},
+    headers: [],
+  });
+}
+
+/**
+ * Extract the richest approval detail for `requestId` from a thread projection object.
+ */
+export function extractApprovalDetail(projection, requestId) {
+  if (!projection || typeof projection !== "object") return null;
+
+  const candidateLists = [];
+  if (Array.isArray(projection.items)) candidateLists.push(projection.items);
+  if (Array.isArray(projection.turnItems)) candidateLists.push(projection.turnItems);
+  if (Array.isArray(projection.turns)) {
+    for (const turn of projection.turns) {
+      if (Array.isArray(turn?.items)) candidateLists.push(turn.items);
+    }
+  }
+
+  for (const list of candidateLists) {
+    for (const entry of list) {
+      const item = entry?.item ?? entry;
+      if (item && item.type === "approval_request" && item.requestId === requestId) {
+        return {
+          requestId: item.requestId,
+          requestKind: item.requestKind || "permission",
+          prompt: item.prompt || "",
+          reason: item.reason || "",
+          pushHooks: item.pushHooks,
+          options: item.options,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Stateful T3 Code RPC protocol engine decoupled from any specific WebSocket transport.
+ */
+export class T3ApprovalClient {
+  /**
+   * @param {{
+   *   sendFrame: (jsonText: string) => void,
+   *   onApprovalsChanged?: (items: object[]) => void,
+   *   onDecisionResult?: (result: { requestId: string, ok: boolean, decision: string, message?: string }) => void,
+   *   onLog?: (msg: string) => void,
+   * }} hooks
+   */
+  constructor(hooks) {
+    this.hooks = hooks;
+    this.nextRpcId = 1;
+    this.shellSubId = null;
+    this.pendingRpcMeta = new Map(); // rpcId -> { kind, threadId?, requestId?, decision? }
+    this.threads = new Map(); // threadId -> { threadId, title, pendingRuntimeRequest }
+    this.details = new Map(); // requestId -> detail from getThreadProjection
+    this.inFlightProjectionThreads = new Set();
+  }
+
+  reset() {
+    this.shellSubId = null;
+    this.pendingRpcMeta.clear();
+    this.threads.clear();
+    this.details.clear();
+    this.inFlightProjectionThreads.clear();
+  }
+
+  /**
+   * Start subscribing to the T3 OrchestrationV2 shell stream right after WS opens.
+   */
+  start() {
+    this.reset();
+    const id = String(this.nextRpcId++);
+    this.shellSubId = id;
+    this.pendingRpcMeta.set(id, { kind: "subscribeShell" });
+    this.hooks.sendFrame(buildEffectRpcRequest(id, "orchestration.subscribeShell", {}));
+  }
+
+  /**
+   * Dispatch `runtime-request.respond` to approve or decline a pending request.
+   */
+  respond({ threadId, requestId, decision, feedback }) {
+    const id = String(this.nextRpcId++);
+    const commandId = `band-${Date.now()}-${id}`;
+    this.pendingRpcMeta.set(id, {
+      kind: "dispatchCommand",
+      threadId,
+      requestId,
+      decision,
+    });
+
+    const payload = {
+      type: "runtime-request.respond",
+      commandId,
+      threadId,
+      requestId,
+      decision,
+    };
+    if (feedback) {
+      payload.feedback = feedback;
+    }
+
+    this.hooks.sendFrame(
+      buildEffectRpcRequest(id, "orchestration.dispatchCommand", payload),
+    );
+    return commandId;
+  }
+
+  /**
+   * Feed a raw incoming WebSocket text frame into the RPC state machine.
+   */
+  handleTextFrame(rawText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+
+    const frames = Array.isArray(parsed) ? parsed : [parsed];
+    for (const frame of frames) {
+      this._handleFrame(frame);
+    }
+  }
+
+  _handleFrame(frame) {
+    if (!frame || typeof frame !== "object") return;
+    const tag = frame._tag;
+    const reqId = frame.requestId != null ? String(frame.requestId) : null;
+
+    if (tag === "Pong" || tag === "Ping") {
+      return;
+    }
+
+    if (tag === "Chunk" && reqId === this.shellSubId) {
+      const values = Array.isArray(frame.values) ? frame.values : [];
+      let changed = false;
+      for (const item of values) {
+        if (this._applyShellStreamItem(item)) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this._emitApprovals();
+      }
+      return;
+    }
+
+    if (tag === "Exit" && reqId && this.pendingRpcMeta.has(reqId)) {
+      const meta = this.pendingRpcMeta.get(reqId);
+      this.pendingRpcMeta.delete(reqId);
+
+      const exit = frame.exit;
+      const isSuccess = exit && exit._tag === "Success";
+
+      if (meta.kind === "getThreadProjection") {
+        this.inFlightProjectionThreads.delete(meta.threadId);
+        if (isSuccess && exit.value) {
+          const detail = extractApprovalDetail(exit.value, meta.requestId);
+          if (detail) {
+            this.details.set(meta.requestId, detail);
+            this._emitApprovals();
+          }
+        }
+        return;
+      }
+
+      if (meta.kind === "dispatchCommand") {
+        if (isSuccess) {
+          this.details.delete(meta.requestId);
+          const thread = this.threads.get(meta.threadId);
+          if (thread && thread.pendingRuntimeRequest?.id === meta.requestId) {
+            thread.pendingRuntimeRequest = null;
+          }
+          this.hooks.onDecisionResult?.({
+            requestId: meta.requestId,
+            ok: true,
+            decision: meta.decision,
+            message: "已提交",
+          });
+          this._emitApprovals();
+        } else {
+          const errMsg = this._extractExitError(exit);
+          this.hooks.onDecisionResult?.({
+            requestId: meta.requestId,
+            ok: false,
+            decision: meta.decision,
+            message: errMsg,
+          });
+        }
+      }
+    }
+  }
+
+  _extractExitError(exit) {
+    try {
+      const cause = exit?.cause;
+      const msg =
+        cause?.error?.message ||
+        cause?.failure?.message ||
+        cause?.defect?.message ||
+        cause?.message;
+      if (typeof msg === "string" && msg.trim()) return msg.trim();
+    } catch {
+      // fallback below
+    }
+    return "T3 拒绝了审批请求";
+  }
+
+  _applyShellStreamItem(item) {
+    if (!item || typeof item !== "object") return false;
+
+    if (item.kind === "snapshot" && item.snapshot) {
+      this.threads.clear();
+      const threads = Array.isArray(item.snapshot.threads) ? item.snapshot.threads : [];
+      for (const thread of threads) {
+        this._upsertThread(thread);
+      }
+      return true;
+    }
+
+    if (item.kind === "thread.updated" && item.thread) {
+      this._upsertThread(item.thread);
+      return true;
+    }
+
+    if (item.kind === "thread.removed" && item.threadId) {
+      const existing = this.threads.get(item.threadId);
+      if (existing?.pendingRuntimeRequest?.id) {
+        this.details.delete(existing.pendingRuntimeRequest.id);
+      }
+      return this.threads.delete(item.threadId);
+    }
+
+    return false;
+  }
+
+  _upsertThread(thread) {
+    if (!thread?.id) return;
+    const prev = this.threads.get(thread.id);
+    const pending = thread.pendingRuntimeRequest || null;
+
+    if (prev?.pendingRuntimeRequest?.id && prev.pendingRuntimeRequest.id !== pending?.id) {
+      this.details.delete(prev.pendingRuntimeRequest.id);
+    }
+
+    this.threads.set(thread.id, {
+      threadId: thread.id,
+      title: thread.title || "未命名线程",
+      pendingRuntimeRequest: pending,
+    });
+
+    if (
+      pending &&
+      pending.id &&
+      !this.details.has(pending.id) &&
+      !this.inFlightProjectionThreads.has(thread.id)
+    ) {
+      this._fetchThreadProjection(thread.id, pending.id);
+    }
+  }
+
+  _fetchThreadProjection(threadId, requestId) {
+    this.inFlightProjectionThreads.add(threadId);
+    const id = String(this.nextRpcId++);
+    this.pendingRpcMeta.set(id, {
+      kind: "getThreadProjection",
+      threadId,
+      requestId,
+    });
+    this.hooks.sendFrame(
+      buildEffectRpcRequest(id, "orchestration.getThreadProjection", { threadId }),
+    );
+  }
+
+  /**
+   * Current sorted list of pending approval requests across all threads.
+   */
+  getPendingApprovals() {
+    const result = [];
+    for (const thread of this.threads.values()) {
+      const pending = thread.pendingRuntimeRequest;
+      if (!pending || !pending.id) continue;
+      const detail = this.details.get(pending.id);
+      const createdAtMs = pending.createdAt ? Date.parse(pending.createdAt) : Date.now();
+      result.push({
+        requestId: pending.id,
+        threadId: thread.threadId,
+        threadTitle: thread.title,
+        requestKind: detail?.requestKind || pending.kind || "permission",
+        prompt:
+          detail?.prompt ||
+          (pending.kind === "user_input"
+            ? "Agent 正在等待输入，请查看手机 T3"
+            : `等待批阅 (${pending.kind || "permission"})`),
+        reason: detail?.reason || "",
+        pushHooks: detail?.pushHooks,
+        userOnly: Boolean(pending.userOnly) || pending.kind === "user_input",
+        createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+      });
+    }
+    result.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    return result;
+  }
+
+  _emitApprovals() {
+    this.hooks.onApprovalsChanged?.(this.getPendingApprovals());
+  }
+}

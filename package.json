@@ -1,0 +1,13 @@
+{
+  "name": "t3-band-approver",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Xiaomi Smart Band 10 Pro QuickApp + Android AstroBox plugin for approving T3 Code actions over T3 Connect",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "bundle:plugin": "node astrobox-plugin/scripts/build.mjs --bundle-only",
+    "pair": "node scripts/pair-t3.mjs",
+    "sim": "node dev-sim/simulator.mjs"
+  }
+}

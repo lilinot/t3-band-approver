@@ -1,0 +1,9 @@
+node_modules/
+dist/
+astrobox-plugin/dist/
+astrobox-plugin/wit/
+watch-app/dist/
+watch-app/build/
+*.abp
+*.rpk
+.DS_Store
