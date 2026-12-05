@@ -2,6 +2,8 @@
   "name": "t3-band-approver-watch",
   "version": "0.1.0",
   "private": true,
+  "author": "lilinot",
+  "license": "MIT",
   "description": "Xiaomi Smart Band 10 Pro (336x480) Vela QuickApp for approving T3 Code actions via Android AstroBox",
   "scripts": {
     "build": "aiot-toolkit build",

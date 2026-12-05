@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "author": "lilinot",
+  "license": "MIT",
   "description": "Xiaomi Smart Band 10 Pro QuickApp + Android AstroBox plugin for approving T3 Code actions over T3 Connect",
   "scripts": {
     "test": "node --test tests/*.test.mjs",

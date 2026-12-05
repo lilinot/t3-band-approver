@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "author": "lilinot",
+  "license": "MIT",
   "scripts": {
     "bundle": "node scripts/build.mjs --bundle-only",
     "build": "node scripts/build.mjs",

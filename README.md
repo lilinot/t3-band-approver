@@ -103,3 +103,11 @@ npm run package
 - [ ] 小米手环 10 Pro 真机安装 `.rpk` 与 `.abp` 联调验证
 - [ ] 根据真机实测微调字体字号、按钮手感和重连体验
 
+---
+
+## 作者与许可
+
+* **Author**: [@lilinot](https://github.com/lilinot)
+* **License**: [MIT](./LICENSE) © 2026 lilinot
+
+
