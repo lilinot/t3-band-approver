@@ -44,16 +44,18 @@ jobs:
         run: |
           npm install
           CJS_DIR="$PWD/node_modules/@bytecodealliance/componentize-js"
-          # Fetch prebuilt StarlingMonkey embedding & WIT interfaces from upstream npm tarball
+          # 1. Fetch prebuilt StarlingMonkey engine & interfaces from upstream npm tarball
           TMP_CJS=$(mktemp -d)
           npm pack @bytecodealliance/componentize-js@0.22.0 --pack-destination "$TMP_CJS"
           tar -xzf "$TMP_CJS"/*.tgz -C "$TMP_CJS"
-          # Copy only prebuilt StarlingMonkey engine & interfaces, then force-build patched Rust splicer
           mkdir -p "$CJS_DIR/lib"
           cp -r "$TMP_CJS/package/lib/interfaces" "$CJS_DIR/lib/"
           cp "$TMP_CJS/package/lib/starlingmonkey_"* "$CJS_DIR/lib/"
-          rm -f "$CJS_DIR/lib/spidermonkey-embedding-splicer"*
-          make -C "$CJS_DIR" lib/spidermonkey-embedding-splicer.js JCO="$PWD/node_modules/.bin/jco"
+          # 2. Clone full patched ComponentizeJS repo (npm strips Cargo.toml/crates via package.json files whitelist)
+          SRC_CJS=$(mktemp -d)
+          git clone --depth 1 --branch astrobox/async-func-support https://github.com/AstralSightStudios/ComponentizeJS.git "$SRC_CJS"
+          make -C "$SRC_CJS" lib/spidermonkey-embedding-splicer.js JCO="$PWD/node_modules/.bin/jco"
+          cp "$SRC_CJS/lib/spidermonkey-embedding-splicer"* "$CJS_DIR/lib/"
           npm run package
 
       - name: Upload .abp artifact
