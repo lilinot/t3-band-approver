@@ -9,7 +9,7 @@
 
 import { access, copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -103,8 +103,9 @@ try {
 }
 
 const { componentize } = await import("@bytecodealliance/componentize-js");
+const witArg = relative(process.cwd(), witDir) || "wit";
 const { component } = await componentize(bundledSource, {
-  witPath: witDir,
+  witPath: witArg,
   worldName: "psys-world-v4",
 });
 

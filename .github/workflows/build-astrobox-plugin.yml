@@ -48,9 +48,11 @@ jobs:
           TMP_CJS=$(mktemp -d)
           npm pack @bytecodealliance/componentize-js@0.22.0 --pack-destination "$TMP_CJS"
           tar -xzf "$TMP_CJS"/*.tgz -C "$TMP_CJS"
+          # Copy only prebuilt StarlingMonkey engine & interfaces, then force-build patched Rust splicer
           mkdir -p "$CJS_DIR/lib"
-          cp -r "$TMP_CJS/package/lib/"* "$CJS_DIR/lib/"
-          # Build the AstroBox async-func-patched Rust splicer
+          cp -r "$TMP_CJS/package/lib/interfaces" "$CJS_DIR/lib/"
+          cp "$TMP_CJS/package/lib/starlingmonkey_"* "$CJS_DIR/lib/"
+          rm -f "$CJS_DIR/lib/spidermonkey-embedding-splicer"*
           make -C "$CJS_DIR" lib/spidermonkey-embedding-splicer.js JCO="$PWD/node_modules/.bin/jco"
           npm run package
 
