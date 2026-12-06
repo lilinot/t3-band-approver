@@ -11,6 +11,6 @@
     "package": "node scripts/build.mjs --package"
   },
   "dependencies": {
-    "@bytecodealliance/componentize-js": "git+https://github.com/AstralSightStudios/ComponentizeJS.git#astrobox/async-func-support"
+    "@bytecodealliance/componentize-js": "git+https://github.com/AstralSightStudios/ComponentizeJS.git#920717c0c9faacd33c4025881b13461a014ca7ca"
   }
 }

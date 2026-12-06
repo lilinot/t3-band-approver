@@ -55,9 +55,11 @@ jobs:
           mkdir -p "$CJS_DIR/lib"
           cp -r "$TMP_CJS/package/lib/interfaces" "$CJS_DIR/lib/"
           cp "$TMP_CJS/package/lib/starlingmonkey_"* "$CJS_DIR/lib/"
-          # 2. Clone full patched ComponentizeJS repo (npm strips Cargo.toml/crates via package.json files whitelist)
+          # 2. Fetch the pinned source (npm strips Cargo.toml and crates from the package).
           SRC_CJS=$(mktemp -d)
-          git clone --depth 1 --branch astrobox/async-func-support https://github.com/AstralSightStudios/ComponentizeJS.git "$SRC_CJS"
+          git init "$SRC_CJS"
+          git -C "$SRC_CJS" fetch --depth 1 https://github.com/AstralSightStudios/ComponentizeJS.git 920717c0c9faacd33c4025881b13461a014ca7ca
+          git -C "$SRC_CJS" checkout --detach FETCH_HEAD
           make -C "$SRC_CJS" lib/spidermonkey-embedding-splicer.js JCO="$PWD/node_modules/.bin/jco"
           cp "$SRC_CJS/lib/spidermonkey-embedding-splicer"* "$CJS_DIR/lib/"
           npm run package
