@@ -102,10 +102,20 @@ try {
   process.exit(1);
 }
 
+// Newer @bytecodealliance/preview2-shim defaults to empty preopens for security.
+// Grant read access to the host root so componentize-js's WASI splicer can read `wit/`.
+try {
+  const fsShim = await import("@bytecodealliance/preview2-shim/filesystem");
+  if (typeof fsShim._setPreopens === "function") {
+    fsShim._setPreopens(process.platform === "win32" ? { [witDir]: witDir } : { "/": "/" });
+  }
+} catch {
+  // Older preview2-shim versions preopen "/" by default
+}
+
 const { componentize } = await import("@bytecodealliance/componentize-js");
-const witArg = relative(process.cwd(), witDir) || "wit";
 const { component } = await componentize(bundledSource, {
-  witPath: witArg,
+  witPath: witDir,
   worldName: "psys-world-v4",
 });
 
