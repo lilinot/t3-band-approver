@@ -13,14 +13,20 @@ const HIGH_RISK_PATTERNS = [
   { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, note: "强制清理未跟踪文件" },
   { re: /\b(drop\s+table|drop\s+database|truncate\s+table|delete\s+from\s+\w+\s*;?\s*$)/i, note: "破坏性数据库操作" },
   { re: /\b(sudo|su\s+-|chmod\s+777|chown\s+-R|mkfs|dd\s+if=|format\s+[a-z]:|diskpart)\b/i, note: "高权限/磁盘命令" },
-  { re: /\b(curl|wget|irm|iwr)\b.*(\|\s*(sh|bash|zsh|pwsh|powershell|iex))/i, note: "管道执行远端脚本" },
-  { re: /(\.env(\.|$)|id_rsa|id_ed25519|credentials|secrets?\.(json|ya?ml)|authorized_keys)/i, note: "涉及密钥或凭据文件" },
+  { re: /\bFormat-Volume\b|\breg(?:\.exe)?\s+delete\b/i, note: "格式化卷或删除注册表项" },
+  { re: /\bkubectl(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s|;&]+|[ \t]+[^\s|;&-][^\s|;&]*)?)*[ \t]+(?:apply|delete)(?=\s|$|[|;&])/i, note: "变更 Kubernetes 集群" },
+  { re: /\bterraform(?:\.exe)?(?:[ \t]+-chdir=(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+))?[ \t]+(?:destroy\b|apply\b[^\r\n|;&]*[ \t]-destroy\b)/i, note: "销毁 Terraform 资源" },
+  { re: /\b(curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)(?:\.exe)?\b[^\r\n;]*\|\s*(?:&\s*)?(?:[^\s|;&]*[\\/])?(?:sh|bash|zsh|fish|pwsh|powershell|iex|Invoke-Expression)(?:\.exe)?(?=[\s"'|;&)]|$)/i, note: "管道执行远端脚本" },
+  { re: /\b(?:iex|Invoke-Expression)\s*\(\s*(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/i, note: "执行远端脚本" },
+  { re: /\b(?:ssh-keygen|ssh-copy-id)(?:\.exe)?(?=\s|$)/i, note: "操作 SSH 密钥" },
+  { re: /(id_rsa|id_ed25519|credentials|secrets?\.(json|ya?ml)|authorized_keys)/i, note: "涉及密钥或凭据文件" },
+  { re: /(?:^|[\s\\/"'`=])(?:\.ssh[\\/]config|\.kube[\\/]config|id_(?:ecdsa|dsa)(?:_sk)?|\.env(?:\.[\w.-]+)?|\.npmrc|\.netrc|\.pypirc|\.token|(?:access|auth|refresh)[_-]token|(?:(?:access|auth|refresh)[_-])?tokens?\.(?:txt|json|ya?ml))(?=$|[\s\\/"'`|;&)])/i, note: "涉及密钥或凭据文件" },
 ];
 
 const MEDIUM_RISK_PATTERNS = [
   { re: /\bgit\s+(push|merge|rebase|checkout\s+-f)\b/i, note: "Git 变更操作" },
   { re: /\b(npm|pnpm|yarn|pip|cargo)\s+(publish|install|add|uninstall)\b/i, note: "包管理变更" },
-  { re: /\b(docker\s+(rm|rmi|system\s+prune)|kubectl\s+delete)\b/i, note: "容器/集群变更" },
+  { re: /\bdocker\s+(rm|rmi|system\s+prune)\b/i, note: "容器/集群变更" },
 ];
 
 /**

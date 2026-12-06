@@ -1,86 +1,91 @@
 <template>
-  <div class="page">
-    <!-- 顶部状态栏（留出 10 Pro 圆角安全区） -->
-    <div class="header">
-      <div class="status-group">
-        <div class="status-dot {{ statusDotClass }}"></div>
-        <text class="header-title">{{ envLabel }}</text>
-      </div>
-      <div class="refresh-btn" onclick="requestSync">
-        <text class="refresh-text">{{ syncing ? '...' : '刷新' }}</text>
-      </div>
-    </div>
-
-    <!-- 错误提示条 -->
-    <div class="banner banner-err" if="{{ bannerText !== '' }}">
-      <text class="banner-text">{{ bannerText }}</text>
-    </div>
-
-    <!-- 主内容区：有待审批项 -->
-    <div class="main" if="{{ items.length > 0 && currentItem }}">
-      <!-- 队列切换栏 -->
-      <div class="pager-row">
-        <div class="pager-btn {{ currentIndex === 0 ? 'btn-disabled' : '' }}" onclick="prevItem">
-          <text class="pager-btn-text">&lt;</text>
+  <stack class="page-stack">
+    <div class="page">
+      <!-- 顶部状态栏（留出 10 Pro 圆角安全区） -->
+      <div class="header">
+        <div class="status-group">
+          <div class="status-dot {{ statusDotClass }}"></div>
+          <text class="header-title">{{ envLabel }}</text>
         </div>
-        <text class="pager-count">待批 {{ currentIndex + 1 }} / {{ totalCount }}</text>
-        <div class="pager-btn {{ currentIndex >= items.length - 1 ? 'btn-disabled' : '' }}" onclick="nextItem">
-          <text class="pager-btn-text">&gt;</text>
+        <div class="refresh-btn" onclick="requestSync">
+          <text class="refresh-text">{{ syncing ? '...' : '刷新' }}</text>
         </div>
       </div>
 
-      <!-- 类型与风险徽章 -->
-      <div class="badge-row">
-        <div class="badge badge-kind">
-          <text class="badge-text">{{ currentKindText }}</text>
-        </div>
-        <div class="badge {{ currentRiskBadgeClass }}">
-          <text class="badge-text">{{ currentRiskText }}</text>
-        </div>
+      <!-- 错误提示条 -->
+      <div class="banner banner-err" if="{{ bannerText !== '' }}">
+        <text class="banner-text">{{ bannerText }}</text>
       </div>
 
-      <!-- 线程标题 -->
-      <text class="thread-title">{{ currentItem.t }}</text>
+      <!-- 主内容区：有待审批项 -->
+      <div class="main" if="{{ items.length > 0 && currentItem }}">
+        <!-- 队列切换栏 -->
+        <div class="pager-row">
+          <div class="pager-btn {{ currentIndex === 0 ? 'btn-disabled' : '' }}" onclick="prevItem">
+            <text class="pager-btn-text">&lt;</text>
+          </div>
+          <text class="pager-count">待批 {{ currentIndex + 1 }} / {{ totalCount }}</text>
+          <div class="pager-btn {{ currentIndex >= items.length - 1 ? 'btn-disabled' : '' }}" onclick="nextItem">
+            <text class="pager-btn-text">&gt;</text>
+          </div>
+        </div>
 
-      <!-- 命令/操作详情滚动区 -->
-      <scroll class="detail-box" scroll-y="true">
-        <text class="detail-prompt">{{ currentItem.p }}</text>
-        <text class="detail-reason" if="{{ currentItem.r !== '' }}">原因: {{ currentItem.r }}</text>
-      </scroll>
+        <!-- 类型与风险徽章 -->
+        <div class="badge-row">
+          <div class="badge badge-kind">
+            <text class="badge-text">{{ currentKindText }}</text>
+          </div>
+          <div class="badge {{ currentRiskBadgeClass }}">
+            <text class="badge-text">{{ currentRiskText }}</text>
+          </div>
+        </div>
 
-      <!-- 锁定高危提示 -->
-      <div class="locked-box" if="{{ currentItem.blocked }}">
-        <text class="locked-text">高危/隐私项，请在手机 T3 审核</text>
-        <div class="action-row">
-          <div class="btn btn-decline btn-wide" onclick="submitDecision('decline')">
-            <text class="btn-text">{{ submitting ? '提交中...' : '直接拒绝' }}</text>
+        <!-- 线程标题与请求时间 -->
+        <div class="card-heading">
+          <text class="thread-title">{{ currentItem.t }}</text>
+          <text class="item-age" if="{{ currentAge !== '' }}">{{ currentAge }}</text>
+        </div>
+
+        <!-- 命令/操作详情滚动区 -->
+        <scroll class="detail-box {{ bannerText !== '' ? 'detail-box-compact' : '' }}" scroll-y="true">
+          <text class="detail-prompt">{{ currentItem.p }}</text>
+          <text class="detail-reason" if="{{ currentItem.r !== '' }}">原因: {{ currentItem.r }}</text>
+        </scroll>
+
+        <!-- 锁定高危提示 -->
+        <div class="locked-box" if="{{ currentItem.blocked }}">
+          <text class="locked-text">高危/隐私项，请在手机 T3 审核</text>
+          <div class="action-row">
+            <div class="btn btn-decline btn-wide" onclick="submitDecision('decline')">
+              <text class="btn-text">{{ submitting ? '提交中...' : '直接拒绝' }}</text>
+            </div>
+          </div>
+        </div>
+
+        <!-- 正常批阅操作区 -->
+        <div class="actions" if="{{ !currentItem.blocked }}">
+          <div class="action-row">
+            <div class="btn btn-decline" onclick="submitDecision('decline')">
+              <text class="btn-text">{{ submitting ? '...' : '拒绝' }}</text>
+            </div>
+            <div class="btn btn-accept" onclick="onTapAccept">
+              <text class="btn-text">{{ submitting ? '...' : '批准' }}</text>
+            </div>
+          </div>
+          <div class="btn-session" onclick="onTapAcceptSession">
+            <text class="btn-session-text">本次会话同类放行</text>
           </div>
         </div>
       </div>
 
-      <!-- 正常批阅操作区 -->
-      <div class="actions" if="{{ !currentItem.blocked }}">
-        <div class="action-row">
-          <div class="btn btn-decline" onclick="submitDecision('decline')">
-            <text class="btn-text">{{ submitting ? '...' : '拒绝' }}</text>
-          </div>
-          <div class="btn btn-accept" onclick="onTapAccept">
-            <text class="btn-text">{{ submitting ? '...' : '批准' }}</text>
-          </div>
+      <!-- 空状态 / 未连接状态 -->
+      <div class="empty-box" if="{{ items.length === 0 }}">
+        <text class="empty-icon">{{ connected && t3Online ? '✓' : '◎' }}</text>
+        <text class="empty-title">{{ emptyTitle }}</text>
+        <text class="empty-desc">{{ emptyDesc }}</text>
+        <div class="empty-btn" onclick="requestSync">
+          <text class="empty-btn-text">同步状态</text>
         </div>
-        <div class="btn-session" onclick="onTapAcceptSession">
-          <text class="btn-session-text">本次会话同类放行</text>
-        </div>
-      </div>
-    </div>
-
-    <!-- 空状态 / 未连接状态 -->
-    <div class="empty-box" if="{{ items.length === 0 }}">
-      <text class="empty-icon">{{ connected && t3Online ? '✓' : '◎' }}</text>
-      <text class="empty-title">{{ emptyTitle }}</text>
-      <text class="empty-desc">{{ emptyDesc }}</text>
-      <div class="empty-btn" onclick="requestSync">
-        <text class="empty-btn-text">同步状态</text>
       </div>
     </div>
 
@@ -99,10 +104,15 @@
         </div>
       </div>
     </div>
-  </div>
+  </stack>
 </template>
 
 <style>
+  .page-stack {
+    width: 336px;
+    height: 480px;
+  }
+
   .page {
     width: 336px;
     height: 480px;
@@ -265,29 +275,49 @@
   }
 
   .badge-text {
+    max-width: 170px;
     font-size: 16px;
     color: #f8fafc;
     lines: 1;
     text-overflow: ellipsis;
   }
 
-  .thread-title {
+  .card-heading {
     width: 308px;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+
+  .thread-title {
+    flex: 1;
+    min-width: 0px;
     font-size: 20px;
     color: #94a3b8;
     lines: 1;
     text-overflow: ellipsis;
-    margin-bottom: 6px;
+  }
+
+  .item-age {
+    margin-left: 8px;
+    flex-shrink: 0;
+    font-size: 16px;
+    color: #a6b4c8;
+    lines: 1;
   }
 
   .detail-box {
     width: 308px;
-    flex: 1;
+    height: 160px;
     background-color: #141923;
     border-radius: 14px;
     padding: 12px;
     margin-bottom: 10px;
     flex-direction: column;
+  }
+
+  .detail-box-compact {
+    height: 112px;
   }
 
   .detail-prompt {
@@ -417,15 +447,11 @@
   }
 
   .modal-mask {
-    position: fixed;
-    left: 0px;
-    top: 0px;
     width: 336px;
     height: 480px;
     background-color: rgba(0, 0, 0, 0.82);
     justify-content: center;
     align-items: center;
-    padding: 18px;
   }
 
   .modal-card {
@@ -481,6 +507,7 @@
   import {
     kindLabel,
     riskLabel,
+    formatRelativeTime,
     buildSyncPayload,
     buildDecidePayload,
     safeParsePacket
@@ -497,7 +524,9 @@
       totalCount: 0,
       items: [],
       currentIndex: 0,
+      nowMs: 0,
       confirmVisible: false,
+      confirmItem: null,
       confirmDecision: '',
       confirmMessage: ''
     },
@@ -512,6 +541,9 @@
       },
       currentKindText() {
         return this.currentItem ? kindLabel(this.currentItem.k) : ''
+      },
+      currentAge() {
+        return this.currentItem ? formatRelativeTime(this.currentItem.ts, this.nowMs) : ''
       },
       currentRiskText() {
         return this.currentItem ? riskLabel(this.currentItem) : ''
@@ -545,7 +577,20 @@
     },
 
     onShow() {
+      this.nowMs = Date.now()
+      this.ageTimer = setInterval(() => {
+        this.nowMs = Date.now()
+      }, 30000)
       this.checkReadyAndSync()
+    },
+
+    onHide() {
+      clearInterval(this.ageTimer)
+      this.cancelConfirm()
+    },
+
+    onDestroy() {
+      clearInterval(this.ageTimer)
     },
 
     vibrateShort() {
@@ -616,6 +661,7 @@
 
       if (msg.op === 'state') {
         var prevLen = this.items.length
+        this.nowMs = Date.now()
         this.syncing = false
         this.connected = true
         this.t3Online = Boolean(msg.ok)
@@ -651,21 +697,22 @@
     },
 
     prevItem() {
-      if (this.currentIndex > 0) {
+      if (!this.confirmVisible && this.currentIndex > 0) {
         this.currentIndex = this.currentIndex - 1
       }
     },
 
     nextItem() {
-      if (this.currentIndex < this.items.length - 1) {
+      if (!this.confirmVisible && this.currentIndex < this.items.length - 1) {
         this.currentIndex = this.currentIndex + 1
       }
     },
 
     onTapAccept() {
       var item = this.currentItem
-      if (!item || this.submitting || item.blocked) return
+      if (!item || this.submitting || this.confirmVisible || item.blocked) return
       if (item.risk === 'high') {
+        this.confirmItem = item
         this.confirmDecision = 'accept'
         this.confirmMessage = '该操作被标记为高危（' + (item.riskNote || '请确认') + '），确定批准吗？'
         this.confirmVisible = true
@@ -676,7 +723,8 @@
 
     onTapAcceptSession() {
       var item = this.currentItem
-      if (!item || this.submitting || item.blocked) return
+      if (!item || this.submitting || this.confirmVisible || item.blocked) return
+      this.confirmItem = item
       this.confirmDecision = 'acceptForSession'
       this.confirmMessage = '确定在本会话内自动放行同类操作吗？'
       this.confirmVisible = true
@@ -684,21 +732,27 @@
 
     cancelConfirm() {
       this.confirmVisible = false
+      this.confirmItem = null
       this.confirmDecision = ''
     },
 
     confirmSubmit() {
       var decision = this.confirmDecision
-      this.confirmVisible = false
-      this.confirmDecision = ''
-      if (decision) {
-        this.submitDecision(decision)
+      var target = this.confirmItem
+      var item = this.currentItem
+      this.cancelConfirm()
+      if (!decision || !target) return
+      if (!item || item.id !== target.id || item.tid !== target.tid || item.blocked) {
+        this.bannerText = '待批请求已变更，请重新核对'
+        return
       }
+      this.submitDecision(decision)
     },
 
     submitDecision(decision) {
       var item = this.currentItem
-      if (!item || !this.conn || this.submitting) return
+      if (!item || !this.conn || this.submitting || this.confirmVisible) return
+      if (item.blocked && decision !== 'decline') return
       this.submitting = true
       this.bannerText = ''
       this.conn.send({
