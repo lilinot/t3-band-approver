@@ -37,7 +37,11 @@ jobs:
         run: |
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
-          git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
+          # AstroBox 2.2.6 predates the v4 socket import. ComponentizeJS
+          # includes the full world's host imports, even if JS never calls them.
+          git init astrobox-plugin/wit
+          git -C astrobox-plugin/wit fetch --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT 61d8681e2708f95fb8c403aeb8147d416dbfe03a
+          git -C astrobox-plugin/wit checkout --detach FETCH_HEAD
 
       - name: Install plugin dependencies & build patched splicer
         working-directory: astrobox-plugin

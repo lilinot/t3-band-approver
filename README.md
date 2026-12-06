@@ -87,12 +87,14 @@ npm run release
 **方式 B：在本地电脑打包（需要 Node.js 20+ 和 Rust `wasm32-wasip1`）**
 ```powershell
 rustup target add wasm32-wasip1
-git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
+git init astrobox-plugin/wit
+git -C astrobox-plugin/wit fetch --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT 61d8681e2708f95fb8c403aeb8147d416dbfe03a
+git -C astrobox-plugin/wit checkout --detach FETCH_HEAD
 cd astrobox-plugin
 npm install
 npm run package
 ```
-生成的 `astrobox-plugin/T3-Band-Approver-0.1.0.abp` 传到安卓手机，在手机版 **AstroBox -> 插件** 中导入并启用（允许 `interconnect` 与 `notification` 权限）。
+这里固定了兼容 AstroBox 2.2.6 的 WIT 版本。将生成的 `astrobox-plugin/T3-Band-Approver-0.1.0.abp` 传到安卓手机，在手机版 **AstroBox → 插件** 中导入并启用。按提示允许读取设备、收发快应用互联消息及发送通知。
 
 ### 步骤 3：连接你的 T3 Connect 环境
 1. 在 T3 桌面端 / 手机端 / CLI 查看你的 **T3 Connect 隧道地址**（如 `https://xxxx.connect.t3.codes`），并生成一个一次性 **配对码（Pairing Code）**。
