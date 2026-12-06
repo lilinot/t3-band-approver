@@ -3,13 +3,14 @@
  *   - Xiaomi Smart Band 10 Pro Vela QuickApp (`com.t3band.approver`)
  *   - Android AstroBox API Level 4 plugin (`T3 Band Approver`)
  *
- * Keep payloads small (< 1.5 KB per message) to stay well within BLE interconnect MTU limits.
+ * Keep state snapshots within a conservative 1.5 KB UTF-8 application budget.
  */
 
 export const WATCH_APP_PACKAGE = "com.t3band.approver";
 export const PROTOCOL_VERSION = 1;
 
 export const MAX_ITEMS_PER_SYNC = 8;
+export const MAX_STATE_BYTES = 1500;
 export const MAX_TITLE_LEN = 28;
 export const MAX_SUMMARY_LEN = 180;
 export const MAX_REASON_LEN = 80;
@@ -68,7 +69,7 @@ export function encodeStateSync(state) {
   const items = Array.isArray(state.items)
     ? state.items.slice(0, MAX_ITEMS_PER_SYNC).map(compactApprovalItem)
     : [];
-  return JSON.stringify({
+  const packet = {
     v: PROTOCOL_VERSION,
     op: "state",
     ok: Boolean(state.connected),
@@ -76,7 +77,14 @@ export function encodeStateSync(state) {
     err: truncateText(state.error || "", 60),
     total: Array.isArray(state.items) ? state.items.length : 0,
     items,
-  });
+  };
+  const encoder = new TextEncoder();
+  let payload = JSON.stringify(packet);
+  while (items.length && encoder.encode(payload).length > MAX_STATE_BYTES) {
+    items.pop();
+    payload = JSON.stringify(packet);
+  }
+  return payload;
 }
 
 /**

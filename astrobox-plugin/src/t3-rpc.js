@@ -134,6 +134,7 @@ export function extractApprovalDetail(projection, requestId) {
   if (!projection || typeof projection !== "object") return null;
 
   const candidateLists = [];
+  if (Array.isArray(projection.visibleTurnItems)) candidateLists.push(projection.visibleTurnItems);
   if (Array.isArray(projection.items)) candidateLists.push(projection.items);
   if (Array.isArray(projection.turnItems)) candidateLists.push(projection.turnItems);
   if (Array.isArray(projection.turns)) {
@@ -170,6 +171,7 @@ export class T3ApprovalClient {
    *   sendFrame: (jsonText: string) => void,
    *   onApprovalsChanged?: (items: object[]) => void,
    *   onDecisionResult?: (result: { requestId: string, ok: boolean, decision: string, message?: string }) => void,
+   *   onProtocolFailure?: (message: string) => void,
    *   onLog?: (msg: string) => void,
    * }} hooks
    */
@@ -180,7 +182,7 @@ export class T3ApprovalClient {
     this.pendingRpcMeta = new Map(); // rpcId -> { kind, threadId?, requestId?, decision? }
     this.threads = new Map(); // threadId -> { threadId, title, pendingRuntimeRequest }
     this.details = new Map(); // requestId -> detail from getThreadProjection
-    this.inFlightProjectionThreads = new Set();
+    this.inFlightProjectionThreads = new Map();
   }
 
   reset() {
@@ -254,11 +256,20 @@ export class T3ApprovalClient {
     const tag = frame._tag;
     const reqId = frame.requestId != null ? String(frame.requestId) : null;
 
-    if (tag === "Pong" || tag === "Ping") {
+    if (tag === "Ping") {
+      this.hooks.sendFrame(JSON.stringify({ _tag: "Pong" }));
+      return;
+    }
+
+    if (tag === "Defect") {
+      this.hooks.onProtocolFailure?.(frame.defect?.message || "T3 RPC 协议错误");
       return;
     }
 
     if (tag === "Chunk" && reqId === this.shellSubId) {
+      // Effect waits for an Ack before sending the next chunk on this stream.
+      this.hooks.sendFrame(JSON.stringify({ _tag: "Ack", requestId: reqId }));
+      if (this.shellSubId !== reqId) return;
       const values = Array.isArray(frame.values) ? frame.values : [];
       let changed = false;
       for (const item of values) {
@@ -279,14 +290,25 @@ export class T3ApprovalClient {
       const exit = frame.exit;
       const isSuccess = exit && exit._tag === "Success";
 
+      if (meta.kind === "subscribeShell") {
+        this.shellSubId = null;
+        this.hooks.onProtocolFailure?.(this._extractExitError(exit) || "T3 待批阅订阅已结束");
+        return;
+      }
+
       if (meta.kind === "getThreadProjection") {
-        this.inFlightProjectionThreads.delete(meta.threadId);
+        if (this.inFlightProjectionThreads.get(meta.threadId) === meta.requestId) {
+          this.inFlightProjectionThreads.delete(meta.threadId);
+        }
+        if (this.threads.get(meta.threadId)?.pendingRuntimeRequest?.id !== meta.requestId) return;
         if (isSuccess && exit.value) {
           const detail = extractApprovalDetail(exit.value, meta.requestId);
           if (detail) {
             this.details.set(meta.requestId, detail);
             this._emitApprovals();
           }
+        } else {
+          this.hooks.onLog?.(this._extractExitError(exit) || "读取 T3 审批详情失败");
         }
         return;
       }
@@ -306,7 +328,7 @@ export class T3ApprovalClient {
           });
           this._emitApprovals();
         } else {
-          const errMsg = this._extractExitError(exit);
+          const errMsg = this._extractExitError(exit) || "T3 拒绝了审批请求";
           this.hooks.onDecisionResult?.({
             requestId: meta.requestId,
             ok: false,
@@ -319,26 +341,24 @@ export class T3ApprovalClient {
   }
 
   _extractExitError(exit) {
-    try {
-      const cause = exit?.cause;
-      const msg =
-        cause?.error?.message ||
-        cause?.failure?.message ||
-        cause?.defect?.message ||
-        cause?.message;
+    const causes = Array.isArray(exit?.cause) ? exit.cause : [exit?.cause];
+    for (const cause of causes) {
+      const msg = cause?.error?.message || cause?.failure?.message || cause?.defect?.message || cause?.message;
       if (typeof msg === "string" && msg.trim()) return msg.trim();
-    } catch {
-      // fallback below
     }
-    return "T3 拒绝了审批请求";
   }
 
   _applyShellStreamItem(item) {
     if (!item || typeof item !== "object") return false;
 
     if (item.kind === "snapshot" && item.snapshot) {
-      this.threads.clear();
+      // Repository identity refreshes reuse `snapshot` with an empty thread list.
+      if (Array.isArray(item.resolvedRepositoryIdentityRoots)) return false;
       const threads = Array.isArray(item.snapshot.threads) ? item.snapshot.threads : [];
+      const snapshotIds = new Set(threads.map((thread) => thread.id));
+      for (const threadId of this.threads.keys()) {
+        if (!snapshotIds.has(threadId)) this._removeThread(threadId);
+      }
       for (const thread of threads) {
         this._upsertThread(thread);
       }
@@ -351,14 +371,17 @@ export class T3ApprovalClient {
     }
 
     if (item.kind === "thread.removed" && item.threadId) {
-      const existing = this.threads.get(item.threadId);
-      if (existing?.pendingRuntimeRequest?.id) {
-        this.details.delete(existing.pendingRuntimeRequest.id);
-      }
-      return this.threads.delete(item.threadId);
+      return this._removeThread(item.threadId);
     }
 
     return false;
+  }
+
+  _removeThread(threadId) {
+    const pendingId = this.threads.get(threadId)?.pendingRuntimeRequest?.id;
+    if (pendingId) this.details.delete(pendingId);
+    this.inFlightProjectionThreads.delete(threadId);
+    return this.threads.delete(threadId);
   }
 
   _upsertThread(thread) {
@@ -380,14 +403,14 @@ export class T3ApprovalClient {
       pending &&
       pending.id &&
       !this.details.has(pending.id) &&
-      !this.inFlightProjectionThreads.has(thread.id)
+      this.inFlightProjectionThreads.get(thread.id) !== pending.id
     ) {
       this._fetchThreadProjection(thread.id, pending.id);
     }
   }
 
   _fetchThreadProjection(threadId, requestId) {
-    this.inFlightProjectionThreads.add(threadId);
+    this.inFlightProjectionThreads.set(threadId, requestId);
     const id = String(this.nextRpcId++);
     this.pendingRpcMeta.set(id, {
       kind: "getThreadProjection",
@@ -421,6 +444,8 @@ export class T3ApprovalClient {
             : `等待批阅 (${pending.kind || "permission"})`),
         reason: detail?.reason || "",
         pushHooks: detail?.pushHooks,
+        options: detail?.options,
+        detailReady: Boolean(detail),
         userOnly: Boolean(pending.userOnly) || pending.kind === "user_input",
         createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
       });

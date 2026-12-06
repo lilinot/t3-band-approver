@@ -181,10 +181,14 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
   await event.onCardRender("card");
   assert.match(card, /T3 在线/);
 
+  const closed = JSON.stringify({ id: 1, type: "closed", code: 1006 });
+  await event.onEvent("plugin-message", JSON.stringify({ eventName: "t3_ws", payload: closed }));
+  await event.onEvent("plugin-message", JSON.stringify({ eventName: "other", host: true, payload: closed }));
+  assert.equal(reconnect, undefined);
   await event.onEvent("plugin-message", JSON.stringify({
     eventName: "t3_ws",
     host: true,
-    payload: JSON.stringify({ id: 1, type: "closed", code: 1006 }),
+    payload: closed,
   }));
   assert.ok(reconnect);
   assert.equal(await event.onEvent("timer", reconnect), "");

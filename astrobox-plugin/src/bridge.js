@@ -63,6 +63,7 @@ export class T3BandBridge {
       sendFrame: (jsonText) => this._sendWsFrame(jsonText),
       onApprovalsChanged: () => this._handleApprovalsUpdated(),
       onDecisionResult: (res) => this._handleDecisionResult(res),
+      onProtocolFailure: (message) => this._handleConnectionFailure(message),
       onLog: (m) => this._log(m),
     });
   }
@@ -79,6 +80,11 @@ export class T3BandBridge {
     Object.assign(this.config, partial);
     if (this.config.deviceAddr && this.config.deviceAddr !== this.registeredWatchAddr) {
       this._ensureWatchListener();
+    }
+    if (partial.enableFocusNotification === false && this.lastNotifiedIds) {
+      this._clearNotification();
+    } else if (partial.enableFocusNotification === true) {
+      this._syncNotification(this.getEnrichedApprovals());
     }
     this.host.onStateChange?.();
   }
@@ -135,14 +141,11 @@ export class T3BandBridge {
       this._log(`已连接 T3 服务端 (${wsUrl})`);
 
       this.t3.start();
+      if (!this.wsConnected) return false;
       this.pushStateToWatch();
       return true;
     } catch (err) {
-      this.wsConnected = false;
-      this.lastError = String(err?.message || err || "连接失败");
-      this._log(`连接 T3 失败: ${this.lastError}`);
-      this.pushStateToWatch();
-      this._scheduleReconnect();
+      this._handleConnectionFailure(String(err?.message || err || "连接失败"));
       return false;
     }
   }
@@ -176,8 +179,19 @@ export class T3BandBridge {
     try {
       this.host.wsSendText(this.wsId, jsonText);
     } catch (err) {
-      this._log(`WS 发送失败: ${err?.message || err}`);
+      this._handleConnectionFailure(`WS 发送失败: ${err?.message || err}`);
     }
+  }
+
+  _handleConnectionFailure(message) {
+    this._closeSocketSilently();
+    this.t3.reset();
+    this.wsConnected = false;
+    this.lastError = message;
+    if (this.lastNotifiedIds) this._clearNotification();
+    this._log(`T3 连接失败: ${message}`);
+    this.pushStateToWatch();
+    if (!this.manualDisconnect) this._scheduleReconnect();
   }
 
   /**
@@ -192,22 +206,17 @@ export class T3BandBridge {
       return;
     }
 
-    // AstroBox wraps host_plugin_message(event_name, payload_json)
-    // Support both `{ eventName, payload }` and direct `{ id, type, data }`.
     let msg = outer;
-    if (typeof outer?.payload === "string") {
+    if (outer?.eventName !== undefined) {
+      if (outer.host !== true || outer.eventName !== WS_EVENT_NAME || typeof outer.payload !== "string") return;
       try {
         msg = JSON.parse(outer.payload);
       } catch {
         return;
       }
-    } else if (outer?.payload && typeof outer.payload === "object") {
-      msg = outer.payload;
     }
 
-    if (this.wsId !== null && msg?.id !== undefined && msg.id !== this.wsId) {
-      return;
-    }
+    if (this.wsId === null || msg?.id !== this.wsId) return;
 
     if (msg?.type === "text" && typeof msg.data === "string") {
       this.t3.handleTextFrame(msg.data);
@@ -216,13 +225,7 @@ export class T3BandBridge {
 
     if (msg?.type === "closed") {
       this.wsId = null;
-      this.wsConnected = false;
-      this.lastError = msg.error || msg.reason || `连接关闭 (${msg.code || 1006})`;
-      this._log(`T3 连接断开: ${this.lastError}`);
-      this.pushStateToWatch();
-      if (!this.manualDisconnect) {
-        this._scheduleReconnect();
-      }
+      this._handleConnectionFailure(msg.error || msg.reason || `连接关闭 (${msg.code || 1006})`);
     }
   }
 
@@ -278,6 +281,9 @@ export class T3BandBridge {
   getEnrichedApprovals() {
     const rawItems = this.t3.getPendingApprovals();
     return rawItems.map((item) => {
+      if (!item.userOnly && !item.detailReady) {
+        return { ...item, risk: "high", riskNote: "尚未取得审批详情，请在 T3 核对", blocked: true };
+      }
       const safety = assessApprovalRisk(item, {
         blockHighRiskOnWatch: this.config.blockHighRiskOnWatch,
       });
@@ -311,6 +317,11 @@ export class T3BandBridge {
         message: "该请求已被其他端处理",
       });
       this.pushStateToWatch();
+      return;
+    }
+
+    if (target.userOnly || (target.options?.length && !target.options.some((option) => option.decision === decision))) {
+      this._sendAckToWatch({ requestId, ok: false, decision, message: "请在手机或电脑 T3 处理此请求" });
       return;
     }
 
@@ -391,7 +402,6 @@ export class T3BandBridge {
 
     const signature = items.map((i) => `${i.requestId}:${i.prompt}`).join("|");
     if (signature === this.lastNotifiedIds) return;
-    this.lastNotifiedIds = signature;
 
     const top = items[0];
     const countLabel = items.length > 1 ? `(${items.length}项待批)` : "(待批阅)";
@@ -417,6 +427,7 @@ export class T3BandBridge {
           },
         },
       });
+      this.lastNotifiedIds = signature;
     } catch (err) {
       this._log(`发送手环焦点通知失败: ${err?.message || err}`);
     }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   WATCH_APP_PACKAGE,
+  MAX_STATE_BYTES,
   encodeDecisionAck,
   encodeStateSync,
   parseWatchMessage,
@@ -15,6 +16,23 @@ import {
   normalizeT3Endpoints,
 } from "../astrobox-plugin/src/t3-rpc.js";
 import { T3BandBridge } from "../astrobox-plugin/src/bridge.js";
+
+test("watch state caps encoded UTF-8 bytes while retaining the full pending count", () => {
+  const items = Array.from({ length: 8 }, (_, i) => ({
+    requestId: `request-${i}`,
+    threadId: `thread-${i}`,
+    threadTitle: "项目".repeat(16),
+    prompt: "核对".repeat(100),
+    reason: "原因".repeat(45),
+    riskNote: "风险".repeat(20),
+  }));
+  const payload = encodeStateSync({ connected: true, items });
+  const packet = JSON.parse(payload);
+  assert.ok(Buffer.byteLength(payload) <= MAX_STATE_BYTES);
+  assert.ok(packet.items.length > 0 && packet.items.length < items.length);
+  assert.equal(packet.total, items.length);
+  assert.equal(packet.items[0].id, "request-0");
+});
 
 test("protocol: truncateText & parseWatchMessage validation", () => {
   assert.equal(truncateText("hello   world\nfrom   t3", 50), "hello world from t3");
@@ -215,6 +233,11 @@ test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist d
   // Should request projection details for both threads
   const projReqs = sentWsFrames.filter((f) => f.tag === "orchestration.getThreadProjection");
   assert.equal(projReqs.length, 2);
+  assert.deepEqual(sentWsFrames.find((frame) => frame._tag === "Ack"), { _tag: "Ack", requestId: shellSubId });
+  assert.ok(watchPackets.at(-1).data.items.every((item) => item.blocked));
+  bridge.handleWatchMessage({ op: "decide", id: "req_danger", tid: "thr_danger", d: "accept" });
+  assert.equal(watchPackets.at(-1).data.ok, false);
+  assert.ok(sentWsFrames.every((frame) => frame.tag !== "orchestration.dispatchCommand"));
 
   // 3. Respond with thread projection details
   for (const req of projReqs) {
@@ -225,15 +248,15 @@ test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist d
       exit: {
         _tag: "Success",
         value: {
-          items: [
+          runtimeRequests: [],
+          turnItems: [
             {
-              item: {
-                type: "approval_request",
-                requestId: isDanger ? "req_danger" : "req_safe",
-                requestKind: "command",
-                prompt: isDanger ? "rm -rf ./production-db" : "npm test",
-                reason: isDanger ? "Clean directory" : "Verify test suite",
-              },
+              type: "approval_request",
+              requestId: isDanger ? "req_danger" : "req_safe",
+              requestKind: "command",
+              prompt: isDanger ? "rm -rf ./production-db" : "npm test",
+              reason: isDanger ? "Clean directory" : "Verify test suite",
+              options: [{ decision: "accept", label: "Accept" }, { decision: "decline", label: "Decline" }],
             },
           ],
         },
@@ -253,6 +276,14 @@ test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist d
   assert.equal(latestState.items[1].p, "rm -rf ./production-db");
   assert.equal(latestState.items[1].blocked, true);
   assert.ok(notifications.length >= 1);
+  bridge.updateConfig({ enableFocusNotification: false });
+  assert.equal(removedNotifications.length, 1);
+  const notificationCount = notifications.length;
+  bridge.updateConfig({ enableFocusNotification: true });
+  assert.equal(notifications.length, notificationCount + 1);
+  bridge.handleWatchMessage({ op: "decide", id: "req_safe", tid: "thr_safe", d: "acceptForSession" });
+  assert.equal(watchPackets.at(-1).data.ok, false);
+  assert.ok(sentWsFrames.every((frame) => frame.tag !== "orchestration.dispatchCommand"));
 
   // 4. Band tries to approve high-risk item -> MUST be blocked by bridge!
   bridge.handleWatchMessage(
@@ -335,6 +366,31 @@ test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist d
 
   assert.equal(bridge.getEnrichedApprovals().length, 0);
   assert.ok(removedNotifications.length >= 1);
+});
+
+test("a failed WebSocket send leaves the bridge offline and schedules reconnect once", () => {
+  const states = [];
+  const closed = [];
+  const timers = [];
+  const bridge = new T3BandBridge({
+    wsConnect: () => ({ id: 42 }),
+    wsSendText: () => { throw new Error("closed before subscribe"); },
+    wsClose: (id) => closed.push(id),
+    registerWatchRecv() {},
+    sendToWatch: (_addr, _pkg, packet) => states.push(JSON.parse(packet)),
+    setTimeout: (_delay, payload) => timers.push(payload),
+  });
+  bridge.updateConfig({ serverUrl: "https://example.test", accessToken: "test", deviceAddr: "band" });
+  assert.equal(bridge.connect(), false);
+  assert.equal(bridge.wsConnected, false);
+  assert.deepEqual(closed, [42]);
+  assert.deepEqual(timers, ["t3_reconnect"]);
+  assert.equal(states.at(-1).ok, false);
+  assert.match(states.at(-1).err, /closed before subscribe/);
+  bridge.handleWsPluginEvent(JSON.stringify({
+    eventName: "t3_ws", host: true, payload: JSON.stringify({ id: 42, type: "closed" }),
+  }));
+  assert.equal(timers.length, 1);
 });
 
 test("T3ApprovalClient handles live thread.updated clearing from mobile T3 app", () => {
