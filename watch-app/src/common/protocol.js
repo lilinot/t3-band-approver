@@ -51,20 +51,20 @@ export function formatRelativeTime(timestamp, now = Date.now()) {
 }
 
 export function buildSyncPayload() {
-  return JSON.stringify({
+  return {
     v: PROTOCOL_VERSION,
     op: 'sync'
-  })
+  }
 }
 
 export function buildDecidePayload(item, decision) {
-  return JSON.stringify({
+  return {
     v: PROTOCOL_VERSION,
     op: 'decide',
     id: item.id,
     tid: item.tid,
     d: decision
-  })
+  }
 }
 
 export function safeParsePacket(raw) {

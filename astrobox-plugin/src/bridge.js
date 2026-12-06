@@ -235,11 +235,12 @@ export class T3BandBridge {
     if (typeof rawPayload === "string") {
       try {
         const wrapper = JSON.parse(rawPayload);
-        if (wrapper && typeof wrapper === "object" && "data" in wrapper && !("op" in wrapper)) {
+        if (wrapper && typeof wrapper === "object" && "payloadText" in wrapper) {
+          if (wrapper.addr !== this.config.deviceAddr || wrapper.pkgName !== this.config.watchPkg) return;
+          dataField = wrapper.payloadText;
+        } else if (wrapper && typeof wrapper === "object" && "data" in wrapper && !("op" in wrapper)) {
+          if (wrapper.addr && wrapper.addr !== this.config.deviceAddr) return;
           dataField = wrapper.data;
-          if (wrapper.addr && !this.config.deviceAddr) {
-            this.config.deviceAddr = wrapper.addr;
-          }
         }
       } catch {
         // rawPayload itself might already be JSON text handled below

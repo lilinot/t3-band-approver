@@ -22,6 +22,7 @@ import { exchangePairingCode } from "./t3-rpc.js";
 
 let activeElementId = "";
 let pairingCodeDraft = "";
+let pairingRevision = 0;
 let devicesCache = [];
 
 const bridge = new T3BandBridge({
@@ -60,10 +61,11 @@ const bridge = new T3BandBridge({
 function refreshConnectedDevices() {
   try {
     devicesCache = getConnectedDeviceList();
-    if (!bridge.config.deviceAddr && devicesCache.length > 0) {
+    if (!devicesCache.some((device) => device.addr === bridge.config.deviceAddr)) {
       const band10 =
         devicesCache.find((d) => /10\s*pro|band/i.test(d.name || "")) || devicesCache[0];
-      bridge.updateConfig({ deviceAddr: band10.addr });
+      const deviceAddr = band10?.addr || "";
+      if (deviceAddr !== bridge.config.deviceAddr) bridge.updateConfig({ deviceAddr });
     }
   } catch (err) {
     bridge._log(`读取已连接设备失败: ${err?.message || err}`);
@@ -75,60 +77,84 @@ function rerenderIfMounted() {
   renderPluginUi(activeElementId);
 }
 
+function extractUiEventValue(raw) {
+  const text = raw.trim();
+  if (text.startsWith("{")) {
+    try {
+      const payload = JSON.parse(text);
+      if (typeof payload?.value === "string") return payload.value.trim();
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      // Older hosts can pass plain input text, including text beginning with "{".
+    }
+  }
+  return text;
+}
+
 function renderPluginUi(elementId) {
   const root = new Element("DIV", null)
+    .prop("key", elementId)
+    .prop("class", "box-border")
     .flex()
     .flexDirection("COLUMN")
+    .widthFull()
+    .minWidth(0)
     .padding(12);
+  const add = (element) => root.child(
+    element.widthFull().minWidth(0).prop("class", "box-border break-words"),
+  );
+  const input = (id, value, key = id) => new Element("INPUT", value)
+    .prop("key", key)
+    .on("CHANGE", id);
 
   const statusText = bridge.wsConnected
     ? `● 已连接 T3 (${bridge.getEnrichedApprovals().length} 项待批阅)`
     : `○ 未连接${bridge.lastError ? `：${bridge.lastError}` : ""}`;
 
-  root.child(new Element("P", "T3 批阅 · 小米手环 10 Pro 手机桥接"));
-  root.child(new Element("P", statusText));
+  add(new Element("P", "T3 批阅 · 小米手环 10 Pro 手机桥接"));
+  add(new Element("P", statusText));
 
   // 1. 当前手环设备
   const currentDev = devicesCache.find((d) => d.addr === bridge.config.deviceAddr);
-  root.child(
+  add(
     new Element(
       "P",
       `当前手环：${currentDev ? `${currentDev.name} (${currentDev.addr})` : bridge.config.deviceAddr || "未检测到已连接手环"}`,
     ),
   );
-  root.child(
+  add(
     new Element("BUTTON", "刷新已连接手环").on("CLICK", "btn_refresh_devices"),
   );
 
   // 2. T3 Connect 隧道地址
-  root.child(new Element("P", "T3 Connect 地址（例如 https://xxx.connect.t3.codes）"));
-  root.child(
-    new Element("INPUT", bridge.config.serverUrl || "").on("CHANGE", "input_server_url"),
+  add(new Element("P", "T3 Connect 地址（例如 https://xxx.connect.t3.codes）"));
+  add(
+    input("input_server_url", bridge.config.serverUrl),
   );
 
   // 3. 方式一：配对码一键换取最小权限 Token
-  root.child(new Element("P", "T3 配对码（一次性，点下方按钮换取长期 Token）"));
-  root.child(
-    new Element("INPUT", pairingCodeDraft).on("CHANGE", "input_pairing_code"),
+  add(new Element("P", "T3 配对码（一次性，点下方按钮换取长期 Token）"));
+  add(
+    input("input_pairing_code", pairingCodeDraft, `pairing_code_${pairingRevision}`),
   );
-  root.child(
+  add(
     new Element("BUTTON", "用配对码换取 Token").on("CLICK", "btn_exchange_token"),
   );
 
   // 4. 方式二：直接粘贴 Bearer Token
-  root.child(new Element("P", "Bearer Access Token（已换取会自动填入，也可手动粘贴）"));
-  root.child(
-    new Element("INPUT", bridge.config.accessToken || "").on("CHANGE", "input_access_token"),
+  add(new Element("P", "Bearer Access Token（已换取会自动填入，也可手动粘贴）"));
+  add(
+    input("input_access_token", bridge.config.accessToken, `access_token_${pairingRevision}`),
   );
 
   // 5. 安全与通知开关
-  root.child(
+  add(
     new Element(
       "BUTTON",
       `高危操作禁止手环直批：${bridge.config.blockHighRiskOnWatch ? "已开启（推荐）" : "已关闭"}`,
     ).on("CLICK", "btn_toggle_safety"),
   );
-  root.child(
+  add(
     new Element(
       "BUTTON",
       `手环焦点通知提醒：${bridge.config.enableFocusNotification ? "已开启" : "已关闭"}`,
@@ -136,21 +162,21 @@ function renderPluginUi(elementId) {
   );
 
   // 6. 连接控制
-  const controlRow = new Element("DIV", null).flex().flexDirection("ROW");
   if (bridge.wsConnected) {
-    controlRow.child(new Element("BUTTON", "断开连接").on("CLICK", "btn_disconnect"));
-    controlRow.child(new Element("BUTTON", "立即同步到手环").on("CLICK", "btn_sync_watch"));
+    add(new Element("BUTTON", "断开连接").on("CLICK", "btn_disconnect"));
   } else {
-    controlRow.child(new Element("BUTTON", "连接 T3 并监听").on("CLICK", "btn_connect"));
+    add(new Element("BUTTON", "连接 T3 并监听").on("CLICK", "btn_connect"));
   }
-  root.child(controlRow);
+  if (bridge.config.deviceAddr) {
+    add(new Element("BUTTON", "立即同步到手环").on("CLICK", "btn_sync_watch"));
+  }
 
   // 7. 待批阅摘要 & 运行日志
   const pending = bridge.getEnrichedApprovals();
   if (pending.length > 0) {
-    root.child(new Element("P", `--- 待批阅 (${pending.length}) ---`));
+    add(new Element("P", `--- 待批阅 (${pending.length}) ---`));
     for (const item of pending.slice(0, 5)) {
-      root.child(
+      add(
         new Element(
           "P",
           `[${item.blocked ? "高危锁定" : item.risk}] ${item.threadTitle}: ${item.prompt}`,
@@ -160,9 +186,9 @@ function renderPluginUi(elementId) {
   }
 
   if (bridge.logs.length > 0) {
-    root.child(new Element("P", "--- 最近日志 ---"));
+    add(new Element("P", "--- 最近日志 ---"));
     for (const line of bridge.logs.slice(0, 6)) {
-      root.child(new Element("P", line));
+      add(new Element("P", line));
     }
   }
 
@@ -206,6 +232,7 @@ export const event = {
     }
     if (eventType === "device-action") {
       refreshConnectedDevices();
+      rerenderIfMounted();
       return "";
     }
     return "";
@@ -214,13 +241,13 @@ export const event = {
   onUiEvent: guardCallback("onUiEvent", async (eventId, _uiEvent, value) => {
     switch (eventId) {
       case "input_server_url":
-        bridge.updateConfig({ serverUrl: value.trim() });
+        bridge.updateConfig({ serverUrl: extractUiEventValue(value) });
         break;
       case "input_pairing_code":
-        pairingCodeDraft = value.trim();
+        pairingCodeDraft = extractUiEventValue(value);
         break;
       case "input_access_token":
-        bridge.updateConfig({ accessToken: value.trim() });
+        bridge.updateConfig({ accessToken: extractUiEventValue(value) });
         break;
       case "btn_refresh_devices":
         refreshConnectedDevices();
@@ -239,6 +266,8 @@ export const event = {
         try {
           const res = await exchangePairingCode(bridge.config.serverUrl, pairingCodeDraft);
           pairingCodeDraft = "";
+          // Refresh both uncontrolled inputs when their values change outside of typing.
+          pairingRevision++;
           bridge.updateConfig({ accessToken: res.accessToken });
           bridge._log("配对成功，已获取最小权限 Bearer Token");
         } catch (err) {

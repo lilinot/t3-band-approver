@@ -15,6 +15,7 @@ class Element {
     this.type = type;
     this.content = content;
     this.children = [];
+    this.props = {};
     this.owned = true;
   }
 
@@ -31,6 +32,22 @@ class Element {
 
   padding(value) {
     assert.ok(Number.isInteger(value) && value >= 0 && value <= 0xffffffff);
+    this.paddingPx = value;
+    return this;
+  }
+
+  prop(name, value) {
+    this.props[name] = value;
+    return this;
+  }
+
+  widthFull() {
+    this.width = "100%";
+    return this;
+  }
+
+  minWidth(value) {
+    this.minWidthPx = value;
     return this;
   }
 
@@ -57,6 +74,8 @@ let deviceError;
 let connectionCount = 0;
 let registeredWatch;
 let reconnect;
+let devices = [{ name: "Mi Band 10 Pro", addr: "band" }];
+const watchSends = [];
 
 const host = {
   ui: {
@@ -78,7 +97,7 @@ const host = {
   device: {
     getConnectedDeviceList() {
       if (deviceError) throw deviceError;
-      return [{ name: "Mi Band 10 Pro", addr: "band" }];
+      return devices;
     },
   },
   register: {
@@ -86,7 +105,11 @@ const host = {
       registeredWatch = [addr, pkg];
     },
   },
-  interconnect: { sendQaicMessage() {} },
+  interconnect: {
+    sendQaicMessage(addr, pkgName, payload) {
+      watchSends.push({ addr, pkgName, payload: JSON.parse(payload) });
+    },
+  },
   notification: { send() {}, remove() {} },
   timer: {
     setTimeout(delay, payload) {
@@ -137,7 +160,18 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
   assert.deepEqual(registeredWatch, ["band", "com.t3band.approver"]);
   await event.onUiRender("settings");
   assert.equal(root.direction, "COLUMN");
-  assert.ok(root.children.some((child) => child.direction === "ROW"));
+  assert.equal(root.width, "100%");
+  assert.equal(root.minWidthPx, 0);
+  assert.equal(root.paddingPx, 12);
+  assert.equal(root.props.class, "box-border");
+  assert.ok(root.children.every((child) => child.width === "100%" && child.minWidthPx === 0));
+  assert.ok(root.children.filter((child) => child.type === "P").every((child) => child.props.class.includes("break-words")));
+  assert.ok(root.children.some((child) => /高危操作禁止手环直批：已开启/.test(child.content)));
+  const safetyLabel = () => root.children.find((child) => child.listener?.id === "btn_toggle_safety").content;
+  await event.onUiEvent("btn_toggle_safety", "CLICK", '{"type":"click"}');
+  assert.match(safetyLabel(), /已关闭/);
+  await event.onUiEvent("btn_toggle_safety", "CLICK", '{"type":"click"}');
+  assert.match(safetyLabel(), /已开启/);
   assert.ok(root.children.some((child) => child.listener?.id === "input_server_url" && child.listener.event === "CHANGE"));
   assert.equal(await event.onUiEvent("input_server_url", "CHANGE", " example.test "), "");
   assert.ok(root.children.some((child) => child.content === "example.test"));
@@ -157,6 +191,56 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
   assert.equal(connectionCount, 2);
 });
 
+test("AstroBox 2.2.6 CHANGE fields supply the URL, pairing code and token as text", async (t) => {
+  const change = (value) => JSON.stringify({ type: "change", value, checked: false });
+  const click = JSON.stringify({ type: "click" });
+  const input = (id) => root.children.find((child) => child.listener?.id === id);
+  const serverKey = input("input_server_url").props.key;
+  const tokenKey = input("input_access_token").props.key;
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response('{"access_token":"paired-token"}'));
+
+  await event.onUiEvent("input_server_url", "CHANGE", change(" http://127.0.0.1:3773 "));
+  await event.onUiEvent("input_pairing_code", "CHANGE", change(" code-123 "));
+  assert.equal(input("input_server_url").content, "http://127.0.0.1:3773");
+  assert.equal(input("input_server_url").props.key, serverKey);
+  assert.equal(input("input_pairing_code").content, "code-123");
+  await event.onUiEvent("btn_exchange_token", "CLICK", click);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "http://127.0.0.1:3773/oauth/token");
+  assert.equal(new URLSearchParams(options.body).get("subject_token"), "code-123");
+  assert.equal(input("input_access_token").content, "paired-token");
+  assert.notEqual(input("input_access_token").props.key, tokenKey);
+  assert.equal(input("input_pairing_code").content, "");
+  await event.onUiEvent("input_access_token", "CHANGE", change(" manual-token "));
+  assert.equal(input("input_access_token").content, "manual-token");
+  await event.onUiEvent("input_access_token", "CHANGE", change(""));
+  assert.equal(input("input_access_token").content, "");
+});
+
+test("AstroBox device-action refreshes the band and interconnect-message unwraps its JSON text", async () => {
+  const pkgName = "com.t3band.approver";
+  const payloadText = '{"v":1,"op":"sync"}';
+  const message = { addr: "band", pkgName, payloadText, payloadHex: Buffer.from(payloadText).toString("hex") };
+  watchSends.length = 0;
+  await event.onEvent("interconnect-message", JSON.stringify(message));
+  assert.equal(watchSends.length, 1);
+  assert.deepEqual(watchSends[0], {
+    addr: "band", pkgName, payload: { v: 1, op: "state", ok: true, env: "T3 Connect", err: "", total: 0, items: [] },
+  });
+  await event.onEvent("interconnect-message", JSON.stringify({ ...message, addr: "another-band" }));
+  await event.onEvent("interconnect-message", JSON.stringify({ ...message, pkgName: "other.app" }));
+  assert.equal(watchSends.length, 1);
+
+  devices = [];
+  await event.onEvent("device-action", JSON.stringify({ action: "disconnected", addr: "band", name: "Mi Band 10 Pro" }));
+  assert.ok(root.children.some((child) => child.content === "当前手环：未检测到已连接手环"));
+  devices = [{ name: "Mi Band 10 Pro", addr: "new-band" }];
+  await event.onEvent("device-action", JSON.stringify({ action: "connected", addr: "new-band", name: "Mi Band 10 Pro" }));
+  assert.deepEqual(registeredWatch, ["new-band", pkgName]);
+  assert.ok(root.children.some((child) => child.content === "当前手环：Mi Band 10 Pro (new-band)"));
+});
+
 test("AstroBox v4 entrypoints contain thrown errors and rejected pairing requests", async (t) => {
   const log = t.mock.method(console, "error", () => {});
   renderError = new Error("UI host failed");
@@ -169,7 +253,7 @@ test("AstroBox v4 entrypoints contain thrown errors and rejected pairing request
     assert.equal(await event.onUiEvent("input_pairing_code", "CHANGE", "test-code"), "");
     assert.equal(await event.onUiEvent("btn_exchange_token", "CLICK", ""), "");
     assert.equal(fetch.mock.callCount(), 1);
-    assert.equal(await event.onEvent("device-action", ""), "");
+    assert.equal(await event.onEvent("device-action", '{"action":"connected","addr":"new-band","name":"Mi Band 10 Pro"}'), "");
     assert.equal(await event.onCardRender("card"), undefined);
     assert.equal(log.mock.callCount(), 6);
   } finally {

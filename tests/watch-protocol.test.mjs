@@ -66,7 +66,7 @@ test("watch confirmation rejects a replaced or newly blocked request", () => {
     ...page.private,
     ...page,
     currentItem: target,
-    conn: { send: ({ data }) => sent.push(JSON.parse(data)) },
+    conn: { send: ({ data }) => sent.push(data) },
   };
 
   view.onTapAccept();
@@ -87,4 +87,35 @@ test("watch confirmation rejects a replaced or newly blocked request", () => {
   view.currentItem = { ...target };
   view.confirmSubmit();
   assert.deepEqual(sent, [{ v: 1, op: "decide", id: "r1", tid: "t1", d: "accept" }]);
+});
+
+test("Vela interconnect sends object data for sync and accepts a phone state response", () => {
+  const pageSource = readFileSync(new URL("../watch-app/src/pages/index/index.ux", import.meta.url), "utf8");
+  const [, pageDefinition] = pageSource.match(/export default (\{[\s\S]+\})\s*<\/script>/);
+  const conn = {
+    getReadyState({ success }) {
+      success({ status: 1 });
+    },
+    send({ data, success, fail }) {
+      if (typeof data !== "object") {
+        fail("invalid data", 202);
+        return;
+      }
+      assert.deepEqual(data, { v: 1, op: "sync" });
+      success();
+      this.onmessage({ data: encodeStateSync({ connected: true, items: [] }) });
+    },
+  };
+  const page = runInNewContext(`(${pageDefinition})`, {
+    interconnect: { instance: () => conn },
+    buildSyncPayload,
+    safeParsePacket,
+    setTimeout() {},
+  });
+  const view = { ...page.private, ...page };
+  view.initInterconnect();
+  assert.equal(view.connected, true);
+  assert.equal(view.t3Online, true);
+  assert.equal(view.syncing, false);
+  assert.equal(view.bannerText, "");
 });
