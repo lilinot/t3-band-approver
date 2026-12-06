@@ -35,6 +35,8 @@ jobs:
 
       - name: Fetch AstroBox WIT definitions
         run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
           git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
 
       - name: Install plugin dependencies & build .abp
