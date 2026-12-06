@@ -1,9 +1,13 @@
 node_modules/
 dist/
+deliverables/
+.temp_*/
 astrobox-plugin/dist/
 astrobox-plugin/wit/
 watch-app/dist/
 watch-app/build/
+watch-app/sign/
 *.abp
 *.rpk
+*.pem
 .DS_Store

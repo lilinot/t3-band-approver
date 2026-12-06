@@ -63,15 +63,26 @@ npm run sim
 ## 四、真机编译与安装到小米手环 10 Pro + 安卓手机
 
 ### 步骤 1：编译并安装手环快应用（`.rpk`）
-1. 下载安装小米官方 **AIoT-IDE**（[Xiaomi Vela 开发者平台](https://iot.mi.com/vela/)）。
-2. 在 AIoT-IDE 中打开本项目的 `watch-app/` 目录。
-3. 构建生成 `.rpk` 安装包（包名为 `com.t3band.approver`）。
-4. 将 `.rpk` 发送到安卓手机，使用手机版 **AstroBox** 一键安装到 **小米手环 10 Pro**。
+
+**方式 A：本地一条命令直接构建（免装 AIoT-IDE，仅需 Node.js + OpenSSL）**
+```powershell
+cd watch-app
+npm install
+# 首次打包需生成自签名证书（Git Bash 自带 openssl，私钥已被 .gitignore 忽略）
+mkdir -p sign/release sign/debug
+openssl req -newkey rsa:2048 -nodes -keyout sign/release/private.pem -x509 -days 3650 -out sign/release/certificate.pem
+cp sign/release/*.pem sign/debug/
+npm run release
+```
+构建产物位于 `watch-app/dist/com.t3band.approver.release.0.1.0.rpk`（约 12 KB）。
+
+**方式 B：直接从 GitHub Actions 下载现成 `.rpk` / 或使用 AIoT-IDE 打开 `watch-app/` 发布**
+* 将 `.rpk` 发送到安卓手机，使用手机版 **AstroBox** 一键安装到 **小米手环 10 Pro**。
 
 ### 步骤 2：构建并安装手机端 AstroBox 插件（`.abp`）
 
-**方式 A：用 GitHub Actions 云端打包（推荐，本机免装 Rust）**
-* 将本仓库推送到 GitHub -> 进入 **Actions -> Build AstroBox Plugin (.abp)** 手动触发 -> 下载产物 `T3-Band-Approver-0.1.0.abp`。
+**方式 A：从 GitHub Actions 直接下载双产物（推荐，本机免装 Rust）**
+* 进入仓库 **Actions → Build Deliverables (.abp & .rpk)** 下载 `T3-Band-Approver-abp`（手机插件 `.abp`）和 `T3-Band-Approver-rpk`（手环快应用 `.rpk`）。
 
 **方式 B：在本地电脑打包（需要 Node.js 20+ 和 Rust `wasm32-wasip1`）**
 ```powershell
@@ -94,12 +105,13 @@ npm run package
 
 ---
 
-## 五、当前进度（v0.1.0 初步）
+## 五、当前进度（v0.1.0）
 
 - [x] 小米手环 10 Pro（`336×480`）Xiaomi Vela JS 快应用界面与互联协议
+- [x] 官方 `aiot-toolkit` 真机签名 `.rpk` 打包打通（12.6 KB）
 - [x] 安卓 AstroBox API Level 4 插件（T3 Connect WSS Effect RPC + 小米焦点通知 + 高危拦截）
-- [x] 本地 `336×480` 仿真器与 5 项端到端自动化测试
-- [x] GitHub Actions 云端自动构建 `.abp` 工作流
+- [x] 本地 `336×480` 仿真器、T3 Connect 实测探针（`scripts/live-probe.mjs`）与 5 项端到端测试
+- [x] GitHub Actions 云端全自动构建 `.abp` + `.rpk` 双安装包
 - [ ] 小米手环 10 Pro 真机安装 `.rpk` 与 `.abp` 联调验证
 - [ ] 根据真机实测微调字体字号、按钮手感和重连体验
 

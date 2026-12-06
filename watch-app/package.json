@@ -5,8 +5,16 @@
   "author": "lilinot",
   "license": "MIT",
   "description": "Xiaomi Smart Band 10 Pro (336x480) Vela QuickApp for approving T3 Code actions via Android AstroBox",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
-    "build": "aiot-toolkit build",
-    "release": "aiot-toolkit release"
+    "start": "aiot start --watch",
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "^1.0.8",
+    "aiot-toolkit": "^2.0.5"
   }
 }

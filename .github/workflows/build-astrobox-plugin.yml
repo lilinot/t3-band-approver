@@ -1,15 +1,23 @@
-name: Build AstroBox Plugin (.abp)
+name: Build Deliverables (.abp & .rpk)
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "astrobox-plugin/**"
-      - "shared/**"
-      - ".github/workflows/build-astrobox-plugin.yml"
+    branches: [ main ]
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run unit & end-to-end tests
+        run: npm test
+
   build-abp:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,9 +37,6 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/AstralSightStudios/AstroBox-Plugin-WIT astrobox-plugin/wit
 
-      - name: Run unit tests
-        run: npm test
-
       - name: Install plugin dependencies & build .abp
         working-directory: astrobox-plugin
         run: |
@@ -43,3 +48,41 @@ jobs:
         with:
           name: T3-Band-Approver-abp
           path: astrobox-plugin/*.abp
+
+  build-rpk:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install watch-app dependencies
+        working-directory: watch-app
+        run: npm install --no-audit --no-fund
+
+      - name: Generate ephemeral release signing cert for CI build
+        working-directory: watch-app
+        run: |
+          mkdir -p sign/release sign/debug
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout sign/release/private.pem \
+            -x509 -days 3650 \
+            -out sign/release/certificate.pem \
+            -subj "/C=CN/ST=CI/L=CI/O=T3BandApprover/CN=com.t3band.approver"
+          cp sign/release/private.pem sign/debug/private.pem
+          cp sign/release/certificate.pem sign/debug/certificate.pem
+
+      - name: Build signed Xiaomi Vela .rpk
+        working-directory: watch-app
+        run: npm run release
+
+      - name: Upload .rpk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3-Band-Approver-rpk
+          path: watch-app/dist/*.rpk
