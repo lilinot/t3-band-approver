@@ -119,3 +119,42 @@ test("Vela interconnect sends object data for sync and accepts a phone state res
   assert.equal(view.syncing, false);
   assert.equal(view.bannerText, "");
 });
+
+test("Vela replies to string and object PINGs without changing approval state", () => {
+  const pageSource = readFileSync(new URL("../watch-app/src/pages/index/index.ux", import.meta.url), "utf8");
+  const [, pageDefinition] = pageSource.match(/export default (\{[\s\S]+\})\s*<\/script>/);
+  const sent = [];
+  const timers = new Map();
+  let timerId = 0;
+  let vibrations = 0;
+  const now = 1_800_000_000_000;
+  const conn = {
+    getReadyState({ success }) { success({ status: 2 }); },
+    send({ data }) { sent.push({ ...data }); },
+  };
+  const page = runInNewContext(`(${pageDefinition})`, {
+    interconnect: { instance: () => conn },
+    safeParsePacket,
+    Date: { now: () => now },
+    setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const view = { ...page.private, ...page, vibrateShort() { vibrations++; } };
+  view.initInterconnect();
+  const state = { op: "state", ok: true, items: [{ id: "approval" }] };
+  conn.onmessage({ data: state });
+  conn.onmessage({ data: '{"t":"ping","n":1}' });
+  conn.onmessage({ data: { t: "ping", n: 2 } });
+  conn.onmessage({ data: { t: "ping", n: "invalid" } });
+
+  assert.deepEqual(sent, [1, 2].map(n => ({ t: "pong", n, ts: now, app: "com.t3band.approver" })));
+  assert.equal(view.probeText, "探针 PING #2");
+  assert.equal(vibrations, 3);
+  assert.equal(view.items, state.items);
+  assert.equal(view.t3Online, true);
+  assert.equal(timers.size, 1);
+  timers.get(timerId)();
+  assert.equal(view.probeText, "");
+  conn.onmessage({ data: { op: "ack", id: "approval", ok: true } });
+  assert.equal(view.items.length, 0);
+});

@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def keystore = providers.environmentVariable('PROBE_KEYSTORE').get()
+def signingPassword = providers.environmentVariable('PROBE_SIGNING_PASSWORD').get()
+
+android {
+    namespace 'com.t3band.approver'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.t3band.approver'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    signingConfigs {
+        probe {
+            storeFile file(keystore)
+            storePassword signingPassword
+            keyAlias 'probe'
+            keyPassword signingPassword
+            storeType 'PKCS12'
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.probe
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation files('libs/xms-wearable-lib_1.4_release.aar')
+    implementation 'androidx.annotation:annotation:1.8.2'
+}

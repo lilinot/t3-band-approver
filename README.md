@@ -119,7 +119,18 @@ npm run package
 
 ---
 
-## 五、当前进度（v0.1.0）
+## 五、小米运动健康互联探针
+
+在同一次 [GitHub Actions 构建](https://github.com/lilinot/t3-band-approver/actions/workflows/build-astrobox-plugin.yml)中下载 `T3-Band-Approver-mi-fitness-probe`。APK 与 RPK 共用包名和临时证书，`cert-sha256.txt` 记录构建时核验的证书指纹。每次构建都会使用新证书，请成对安装。
+
+1. 在手机手动安装探针 APK。用 AstroBox 将配套 RPK 装到手环。如果手环拒绝同包名异签名覆盖，保留原 AstroBox RPK 作恢复用，确认后先卸载旧手环应用再装探针 RPK。
+2. 在 AstroBox 断开手环，打开原版小米运动健康（`com.mi.health` 3.62.0）并确认手环已连接。打开手环上的「T3 批阅」，再打开手机「T3 手环互联探针」，点「1. 查询已连接手环」。
+3. 点「2. 检查/申请互联权限」，按小米运动健康的提示确认授权，查看日志中的 `DEVICE_MANAGER` 结果。
+4. 点「3. 开启监听 + 发送 PING」。手环显示 `探针 PING #n` 并短振，手机收到带相同 `n` 和 `app` 为 `com.t3band.approver` 的 `pong` 即双向互联通过。若失败，保留节点、权限、发送和接收日志，便于定位失败阶段。
+
+探针使用小米官方示例包中的 Wearable SDK 1.4，CI 下载时核验 AAR 的 SHA-256。[小米 Vela 互联文档](https://iot.mi.com/vela/quickapp/zh/features/network/interconnect.html)
+
+## 六、当前进度（v0.1.0）
 
 - [x] 小米手环 10 Pro（`336×480`）Xiaomi Vela JS 快应用界面与互联协议
 - [x] 官方 `aiot-toolkit` 真机签名 `.rpk` 打包打通（12.6 KB）

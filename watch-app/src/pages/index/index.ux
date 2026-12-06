@@ -5,7 +5,7 @@
       <div class="header">
         <div class="status-group">
           <div class="status-dot {{ statusDotClass }}"></div>
-          <text class="header-title">{{ envLabel }}</text>
+          <text class="header-title">{{ probeText || envLabel }}</text>
         </div>
         <div class="refresh-btn" onclick="requestSync">
           <text class="refresh-text">{{ syncing ? '...' : '刷新' }}</text>
@@ -520,6 +520,7 @@
       syncing: false,
       submitting: false,
       envLabel: 'T3 批阅',
+      probeText: '',
       bannerText: '',
       totalCount: 0,
       items: [],
@@ -591,6 +592,7 @@
 
     onDestroy() {
       clearInterval(this.ageTimer)
+      clearTimeout(this.probeTimer)
     },
 
     vibrateShort() {
@@ -657,7 +659,16 @@
 
     handleIncoming(raw) {
       var msg = safeParsePacket(raw)
-      if (!msg || !msg.op) return
+      if (!msg) return
+
+      if (msg.t === 'ping' && typeof msg.n === 'number' && isFinite(msg.n)) {
+        this.conn.send({ data: { t: 'pong', n: msg.n, ts: Date.now(), app: 'com.t3band.approver' } })
+        this.probeText = '探针 PING #' + msg.n
+        this.vibrateShort()
+        clearTimeout(this.probeTimer)
+        this.probeTimer = setTimeout(() => { this.probeText = '' }, 2500)
+        return
+      }
 
       if (msg.op === 'state') {
         var prevLen = this.items.length

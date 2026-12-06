@@ -10,4 +10,12 @@ watch-app/sign/
 *.abp
 *.rpk
 *.pem
+*.jks
+*.p12
+*.keystore
+*.apk
+*.aar
+build/
+.gradle/
+android-probe/local.properties
 .DS_Store
