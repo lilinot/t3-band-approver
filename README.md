@@ -102,8 +102,20 @@ npm run package
    * 确认已选中你的 **小米手环 10 Pro**；
    * 填入 T3 Connect 地址与配对码，点击 **「用配对码换取 Token」**（也可以在电脑执行 `npm run pair -- https://xxxx.connect.t3.codes <配对码>` 换出 Token 后粘贴进去）；
    * 点击 **「连接 T3 并监听」**。
-3. 在安卓系统设置中为 **AstroBox** 开启「后台运行 / 无电池优化限制」，确保切到后台后蓝牙和 WebSocket 连接稳定。
+3. 在 Android 的 **设置 → 应用 → AstroBox → 电池用量** 中允许后台运行，并选择「不限制」或关闭电池优化。不同系统的菜单名称可能不同。
 4. 现在打开小米手环 10 Pro 上的 **「T3 批阅」** 应用，即可实时同步并批阅！
+
+### 日常切换 AstroBox 和小米运动健康
+
+- 编码时用 AstroBox 连接手环，打开插件，点 **「连接 T3 并监听」**。如果手环尚未显示，先确认 AstroBox 已连上手环，再点 **「刷新已连接手环」**。
+- 结束批阅时，在 AstroBox 的设备页断开手环，然后打开小米运动健康并等待回连。手环本机保留的步数、心率和睡眠等记录会在回连后同步，必要时在小米运动健康手动触发同步。[小米手环 10 Pro 常见问题](https://www.mi.com/global/support/faq/details/KA-703579/)
+- 插件会在 AstroBox 的插件目录保存服务地址、Token、手环地址和两个开关。重开应用可直接连接。**「清空已保存 Token」** 会断开 T3 并删除本地保存的 Token。若需要撤销服务端授权，请在 T3 的 **设置 → 共享与访问** 中撤销对应连接。Token 以 JSON 文本保存在插件目录，覆盖导入新版插件会重建该目录，需要重新配对。
+
+### 使用局域网或 Tailscale，日常连接免 ADB
+
+- **同一可信局域网**：在电脑执行 `t3 up --lan`，用 `t3 status` 确认服务端口。手机和电脑连同一局域网，在插件填入电脑的 LAN 地址，例如 `http://192.168.1.50:3773`。在电脑运行 `t3 pair --scope orchestration:read --scope orchestration:operate`，把输出中的 `Token:` 值填到插件的「配对码」栏。
+- **跨网络**：手机与电脑加入同一 Tailscale 网络，启用 MagicDNS 和 HTTPS 证书。T3 服务运行后，在电脑执行 `t3 pair --tailscale --scope orchestration:read --scope orchestration:operate`，将输出里的 `https://…ts.net` 服务根地址和一次性配对码分别填进插件。[T3 官方远程访问文档](https://t3.codes/docs/remote-access)
+- 点击 **「用配对码换取 Token」**，再点 **「连接 T3 并监听」**。通过真实网络地址连通后，日常使用便可脱离 ADB 转发。
 
 ---
 

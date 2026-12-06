@@ -102,6 +102,16 @@ try {
   process.exit(1);
 }
 
+// Match the WASI p2 definitions linked by AstroBox 2.2.6 (Wasmtime 48.0.2).
+const wasiWit = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/e9f1ea232fd245aea338ab3eb7d73487ae75cab1/crates/wasi/src/p2/wit/deps";
+await Promise.all(["clocks", "filesystem", "io"].map(async (name) => {
+  const url = `${wasiWit}/${name}.wit`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Could not fetch ${url}: HTTP ${response.status}`);
+  await writeFile(join(witDir, "deps", `${name}.wit`), await response.text(), "utf8");
+}));
+await copyFile(join(root, "wit-storage.wit"), join(witDir, "storage.wit"));
+
 // Newer @bytecodealliance/preview2-shim defaults to empty preopens for security.
 // Grant read access to the host root so componentize-js's WASI splicer can read `wit/`.
 try {
@@ -116,7 +126,7 @@ try {
 const { componentize } = await import("@bytecodealliance/componentize-js");
 const { component } = await componentize(bundledSource, {
   witPath: witDir,
-  worldName: "psys-world-v4",
+  worldName: "psys-world-v4-storage",
 });
 
 await writeFile(join(dist, manifest.entry), component);

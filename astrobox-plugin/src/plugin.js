@@ -1,5 +1,5 @@
 /**
- * AstroBox API Level 4 Plugin Entry (`psys-world-v4`)
+ * AstroBox API Level 4 Plugin Entry (`psys-world-v4-storage`)
  *
  * Runs on Android AstroBox (and desktop/iOS AstroBox).
  * Bridges T3 Code (via T3 Connect HTTPS/WSS tunnel) <-> Xiaomi Smart Band 10 Pro QuickApp (`com.t3band.approver`).
@@ -18,11 +18,16 @@ import { Element, render, renderToTextCard } from "astrobox:psys-host-v4/ui";
 import { connect as wsConnect, send as wsSend, close as wsClose } from "astrobox:psys-host-v4/websocket";
 
 import { T3BandBridge } from "./bridge.js";
+import { loadPluginConfig, savePluginConfig } from "./config.js";
 import { exchangePairingCode } from "./t3-rpc.js";
 
 let activeElementId = "";
 let pairingCodeDraft = "";
-let pairingRevision = 0;
+let accessTokenDraft = "";
+let inputRevision = 0;
+let pairingRequest = 0;
+let configLoaded = false;
+let storageNotice = "";
 let devicesCache = [];
 
 const bridge = new T3BandBridge({
@@ -58,17 +63,59 @@ const bridge = new T3BandBridge({
   },
 });
 
+function loadConfigOnce() {
+  if (configLoaded) return;
+  configLoaded = true;
+  let config;
+  try {
+    config = loadPluginConfig();
+  } catch (error) {
+    storageNotice = `读取本地配置失败，已使用默认设置（${error?.payload || error?.message || error}）`;
+  }
+  if (config) bridge.updateConfig(config);
+}
+
+function updateSavedConfig(partial) {
+  try {
+    savePluginConfig({ ...bridge.config, ...partial });
+    storageNotice = "";
+  } catch (error) {
+    storageNotice = `写入本地配置失败，本地文件可能仍为旧配置（${error?.payload || error?.message || error}）`;
+  }
+  bridge.updateConfig(partial);
+}
+
+function stopConnection() {
+  if (bridge.wsId !== null || bridge.reconnectTimerId !== null) bridge.disconnect();
+  else bridge.manualDisconnect = true;
+}
+
+function replaceAccessToken(accessToken) {
+  pairingRequest++;
+  accessTokenDraft = "";
+  pairingCodeDraft = "";
+  inputRevision++;
+  updateSavedConfig({ accessToken });
+  stopConnection();
+}
+
 function refreshConnectedDevices() {
+  const wasConnected = devicesCache.some((device) => device.addr === bridge.config.deviceAddr);
+  const previousAddr = bridge.config.deviceAddr;
   try {
     devicesCache = getConnectedDeviceList();
-    if (!devicesCache.some((device) => device.addr === bridge.config.deviceAddr)) {
-      const band10 =
-        devicesCache.find((d) => /10\s*pro|band/i.test(d.name || "")) || devicesCache[0];
-      const deviceAddr = band10?.addr || "";
-      if (deviceAddr !== bridge.config.deviceAddr) bridge.updateConfig({ deviceAddr });
-    }
   } catch (err) {
     bridge._log(`读取已连接设备失败: ${err?.message || err}`);
+    return;
+  }
+  if (!devicesCache.some((device) => device.addr === previousAddr)) {
+    const band = devicesCache.find((device) => /10\s*pro|手环\s*10|band/i.test(device.name || ""));
+    const device = band || (!previousAddr ? devicesCache[0] : null);
+    if (device) updateSavedConfig({ deviceAddr: device.addr });
+  }
+  if (bridge.wsConnected && (!wasConnected || previousAddr !== bridge.config.deviceAddr) &&
+      devicesCache.some((device) => device.addr === bridge.config.deviceAddr)) {
+    bridge.pushStateToWatch();
   }
 }
 
@@ -119,7 +166,7 @@ function renderPluginUi(elementId) {
   add(
     new Element(
       "P",
-      `当前手环：${currentDev ? `${currentDev.name} (${currentDev.addr})` : bridge.config.deviceAddr || "未检测到已连接手环"}`,
+      `当前手环：${currentDev ? `${currentDev.name} (${currentDev.addr})` : "未检测到已连接手环"}`,
     ),
   );
   add(
@@ -127,7 +174,7 @@ function renderPluginUi(elementId) {
   );
 
   // 2. T3 Connect 隧道地址
-  add(new Element("P", "T3 Connect 地址（例如 https://xxx.connect.t3.codes）"));
+  add(new Element("P", "T3 服务地址（T3 Connect、局域网或 Tailscale）"));
   add(
     input("input_server_url", bridge.config.serverUrl),
   );
@@ -135,17 +182,26 @@ function renderPluginUi(elementId) {
   // 3. 方式一：配对码一键换取最小权限 Token
   add(new Element("P", "T3 配对码（一次性，点下方按钮换取长期 Token）"));
   add(
-    input("input_pairing_code", pairingCodeDraft, `pairing_code_${pairingRevision}`),
+    input("input_pairing_code", pairingCodeDraft, `pairing_code_${inputRevision}`),
   );
   add(
     new Element("BUTTON", "用配对码换取 Token").on("CLICK", "btn_exchange_token"),
   );
 
   // 4. 方式二：直接粘贴 Bearer Token
-  add(new Element("P", "Bearer Access Token（已换取会自动填入，也可手动粘贴）"));
+  const tokenStatus = bridge.config.accessToken
+    ? (storageNotice ? "已设置（请检查本地保存状态）" : "已保存")
+    : "未设置";
+  add(new Element("P", `Bearer Token：${tokenStatus}`));
+  if (storageNotice) add(new Element("P", storageNotice));
   add(
-    input("input_access_token", bridge.config.accessToken, `access_token_${pairingRevision}`),
+    input("input_access_token", "", `access_token_${inputRevision}`)
+      .prop("type", "password").prop("placeholder", "粘贴新 Token").prop("auto-complete", "off"),
   );
+  add(new Element("BUTTON", "保存新 Token").on("CLICK", "btn_save_token"));
+  if (bridge.config.accessToken || storageNotice) {
+    add(new Element("BUTTON", "清空已保存 Token").on("CLICK", "btn_clear_token"));
+  }
 
   // 5. 安全与通知开关
   add(
@@ -167,7 +223,7 @@ function renderPluginUi(elementId) {
   } else {
     add(new Element("BUTTON", "连接 T3 并监听").on("CLICK", "btn_connect"));
   }
-  if (bridge.config.deviceAddr) {
+  if (currentDev) {
     add(new Element("BUTTON", "立即同步到手环").on("CLICK", "btn_sync_watch"));
   }
 
@@ -210,6 +266,7 @@ function guardCallback(name, callback, fallback) {
 
 export const lifecycle = {
   onLoad: guardCallback("onLoad", () => {
+    loadConfigOnce();
     refreshConnectedDevices();
     bridge._log("T3 Band Approver 插件已加载");
   }),
@@ -240,40 +297,52 @@ export const event = {
 
   onUiEvent: guardCallback("onUiEvent", async (eventId, _uiEvent, value) => {
     switch (eventId) {
-      case "input_server_url":
-        bridge.updateConfig({ serverUrl: extractUiEventValue(value) });
+      case "input_server_url": {
+        const serverUrl = extractUiEventValue(value);
+        if (serverUrl === bridge.config.serverUrl) break;
+        pairingRequest++;
+        stopConnection();
+        updateSavedConfig({ serverUrl });
         break;
+      }
       case "input_pairing_code":
         pairingCodeDraft = extractUiEventValue(value);
         break;
       case "input_access_token":
-        bridge.updateConfig({ accessToken: extractUiEventValue(value) });
+        accessTokenDraft = extractUiEventValue(value);
+        break;
+      case "btn_save_token":
+        if (accessTokenDraft) replaceAccessToken(accessTokenDraft);
+        else bridge._log("请先粘贴新 Token");
+        break;
+      case "btn_clear_token":
+        replaceAccessToken("");
         break;
       case "btn_refresh_devices":
         refreshConnectedDevices();
         break;
       case "btn_toggle_safety":
-        bridge.updateConfig({
+        updateSavedConfig({
           blockHighRiskOnWatch: !bridge.config.blockHighRiskOnWatch,
         });
         break;
       case "btn_toggle_notify":
-        bridge.updateConfig({
+        updateSavedConfig({
           enableFocusNotification: !bridge.config.enableFocusNotification,
         });
         break;
-      case "btn_exchange_token":
+      case "btn_exchange_token": {
+        const request = ++pairingRequest;
         try {
           const res = await exchangePairingCode(bridge.config.serverUrl, pairingCodeDraft);
-          pairingCodeDraft = "";
-          // Refresh both uncontrolled inputs when their values change outside of typing.
-          pairingRevision++;
-          bridge.updateConfig({ accessToken: res.accessToken });
+          if (request !== pairingRequest) break;
+          replaceAccessToken(res.accessToken);
           bridge._log("配对成功，已获取最小权限 Bearer Token");
         } catch (err) {
-          bridge._log(err?.message || String(err));
+          if (request === pairingRequest) bridge._log(err?.message || String(err));
         }
         break;
+      }
       case "btn_connect":
         refreshConnectedDevices();
         bridge.connect();
@@ -293,6 +362,7 @@ export const event = {
   }, ""),
 
   onUiRender: guardCallback("onUiRender", (elementId) => {
+    loadConfigOnce();
     refreshConnectedDevices();
     renderPluginUi(elementId);
     activeElementId = elementId;

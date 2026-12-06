@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { registerHooks } from "node:module";
-import test from "node:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
 
 // AstroBox-Plugin-WIT@61d8681: the UI enums are uppercase even though
 // the event-type enum and WebSocket/notification variant tags are lowercase.
@@ -74,10 +77,48 @@ let deviceError;
 let connectionCount = 0;
 let registeredWatch;
 let reconnect;
+let socketCloses = 0;
 let devices = [{ name: "Mi Band 10 Pro", addr: "band" }];
 const watchSends = [];
+const pluginDir = mkdtempSync(join(tmpdir(), "t3-band-test-"));
+const configFile = join(pluginDir, "t3-band-config.json");
+let renameError;
+after(() => rmSync(pluginDir, { recursive: true }));
 
 const host = {
+  preopens: {
+    getDirectories: () => [[{
+      [Symbol.dispose]() {},
+      openAt(_pathFlags, path, openFlags, flags) {
+        let fd;
+        try {
+          fd = openSync(join(pluginDir, path), openFlags.truncate && flags.write ? "w" : "r");
+        } catch (error) {
+          if (error.code === "ENOENT") error.payload = "no-entry";
+          throw error;
+        }
+        return {
+          read(length, offset) {
+            // Force short reads to exercise the bounded read loop.
+            const buffer = new Uint8Array(Math.min(32, Number(length)));
+            const count = readSync(fd, buffer, 0, buffer.length, Number(offset));
+            return [buffer.subarray(0, count), count < buffer.length];
+          },
+          write(bytes, offset) {
+            return BigInt(writeSync(fd, bytes, 0, bytes.length, Number(offset)));
+          },
+          syncData() {},
+          [Symbol.dispose]: () => closeSync(fd),
+        };
+      },
+      renameAt(from, target, to) {
+        assert.equal(this, target);
+        if (renameError) throw renameError;
+        renameSync(join(pluginDir, from), join(pluginDir, to));
+      },
+      unlinkFileAt: (path) => unlinkSync(join(pluginDir, path)),
+    }, "."]],
+  },
   ui: {
     Element,
     render(id, element) {
@@ -132,7 +173,7 @@ const host = {
       assert.equal(message.tag, "text");
       assert.equal(typeof message.val, "string");
     },
-    close() {},
+    close() { socketCloses++; },
   },
 };
 
@@ -141,15 +182,19 @@ globalThis[key] = host;
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     const prefix = "astrobox:psys-host-v4/";
-    if (!specifier.startsWith(prefix)) return nextResolve(specifier, context);
-    const name = specifier.slice(prefix.length);
+    const name = specifier === "wasi:filesystem/preopens@0.2.12"
+      ? "preopens"
+      : specifier.startsWith(prefix) ? specifier.slice(prefix.length) : null;
+    if (!name) return nextResolve(specifier, context);
     const source = `export const { ${Object.keys(host[name]).join(", ")} } = globalThis[Symbol.for("t3-band-test-host")][${JSON.stringify(name)}];`;
     return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
   },
 });
 const { lifecycle, event } = await import("../astrobox-plugin/src/plugin.js");
-hooks.deregister();
-delete globalThis[key];
+after(() => {
+  hooks.deregister();
+  delete globalThis[key];
+});
 
 test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinned ABI", async () => {
   assert.throws(() => new Element("div", null), /element-type/);
@@ -176,6 +221,7 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
   assert.equal(await event.onUiEvent("input_server_url", "CHANGE", " example.test "), "");
   assert.ok(root.children.some((child) => child.content === "example.test"));
   await event.onUiEvent("input_access_token", "CHANGE", "test-token");
+  await event.onUiEvent("btn_save_token", "CLICK", "");
   await event.onUiEvent("btn_connect", "CLICK", "");
   assert.equal(connectionCount, 1);
   await event.onCardRender("card");
@@ -196,6 +242,8 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
 });
 
 test("AstroBox 2.2.6 CHANGE fields supply the URL, pairing code and token as text", async (t) => {
+  const { event } = await import("../astrobox-plugin/src/plugin.js?pair");
+  await event.onUiRender("settings");
   const change = (value) => JSON.stringify({ type: "change", value, checked: false });
   const click = JSON.stringify({ type: "click" });
   const input = (id) => root.children.find((child) => child.listener?.id === id);
@@ -213,16 +261,22 @@ test("AstroBox 2.2.6 CHANGE fields supply the URL, pairing code and token as tex
   const [url, options] = fetch.mock.calls[0].arguments;
   assert.equal(url, "http://127.0.0.1:3773/oauth/token");
   assert.equal(new URLSearchParams(options.body).get("subject_token"), "code-123");
-  assert.equal(input("input_access_token").content, "paired-token");
+  const storedToken = () => JSON.parse(readFileSync(configFile, "utf8")).accessToken;
+  assert.equal(storedToken(), "paired-token");
+  assert.equal(input("input_access_token").props.type, "password");
+  assert.equal(input("input_access_token").content, "");
+  assert.ok(root.children.some((child) => child.content === "Bearer Token：已保存"));
   assert.notEqual(input("input_access_token").props.key, tokenKey);
   assert.equal(input("input_pairing_code").content, "");
   await event.onUiEvent("input_access_token", "CHANGE", change(" manual-token "));
-  assert.equal(input("input_access_token").content, "manual-token");
-  await event.onUiEvent("input_access_token", "CHANGE", change(""));
+  assert.equal(storedToken(), "paired-token");
+  await event.onUiEvent("btn_save_token", "CLICK", click);
+  assert.equal(storedToken(), "manual-token");
   assert.equal(input("input_access_token").content, "");
 });
 
 test("AstroBox device-action refreshes the band and interconnect-message unwraps its JSON text", async () => {
+  await event.onUiRender("settings");
   const pkgName = "com.t3band.approver";
   const payloadText = '{"v":1,"op":"sync"}';
   const message = { addr: "band", pkgName, payloadText, payloadHex: Buffer.from(payloadText).toString("hex") };
@@ -239,10 +293,74 @@ test("AstroBox device-action refreshes the band and interconnect-message unwraps
   devices = [];
   await event.onEvent("device-action", JSON.stringify({ action: "disconnected", addr: "band", name: "Mi Band 10 Pro" }));
   assert.ok(root.children.some((child) => child.content === "当前手环：未检测到已连接手环"));
+  assert.equal(JSON.parse(readFileSync(configFile, "utf8")).deviceAddr, "band");
   devices = [{ name: "Mi Band 10 Pro", addr: "new-band" }];
   await event.onEvent("device-action", JSON.stringify({ action: "connected", addr: "new-band", name: "Mi Band 10 Pro" }));
   assert.deepEqual(registeredWatch, ["new-band", pkgName]);
   assert.ok(root.children.some((child) => child.content === "当前手环：Mi Band 10 Pro (new-band)"));
+});
+
+test("saved settings reload, reconnect, and clear the token without erasing other fields", async () => {
+  const settings = {
+    serverUrl: "https://example.test",
+    accessToken: "test-token",
+    deviceAddr: "preferred-band",
+    blockHighRiskOnWatch: false,
+    enableFocusNotification: false,
+  };
+  writeFileSync(configFile, JSON.stringify(settings));
+  const { lifecycle, event } = await import("../astrobox-plugin/src/plugin.js?reload");
+  devices = [];
+  try {
+    await lifecycle.onLoad();
+    await event.onUiRender("settings");
+    const hasText = (text) => root.children.some((child) => child.content.includes(text));
+    assert.equal(hasText("https://example.test"), true);
+    assert.equal(hasText("当前手环：未检测到已连接手环"), true);
+    assert.equal(hasText("高危操作禁止手环直批：已关闭"), true);
+    assert.equal(hasText("手环焦点通知提醒：已关闭"), true);
+    assert.equal(hasText("test-token"), false);
+    const connects = connectionCount;
+    await event.onUiEvent("btn_connect", "CLICK", "");
+    assert.equal(connectionCount, connects + 1);
+    const closes = socketCloses;
+    await event.onUiEvent("btn_clear_token", "CLICK", "");
+    assert.equal(socketCloses, closes + 1);
+    assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), { ...settings, accessToken: "" });
+    const restart = await import("../astrobox-plugin/src/plugin.js?cleared");
+    await restart.event.onUiRender("settings");
+    assert.equal(hasText("Bearer Token：未设置"), true);
+    await restart.event.onUiEvent("btn_connect", "CLICK", "");
+    assert.equal(connectionCount, connects + 1);
+  } finally {
+    devices = [{ name: "Mi Band 10 Pro", addr: "new-band" }];
+  }
+});
+
+test("invalid JSON falls back to defaults and a failed save reports the issue", async () => {
+  writeFileSync(configFile, '{"accessToken":"token-fragment"');
+  const { event } = await import("../astrobox-plugin/src/plugin.js?corrupt");
+  devices = [];
+  try {
+    await event.onUiRender("settings");
+    const hasText = (text) => root.children.some((child) => child.content.includes(text));
+    assert.equal(hasText("读取本地配置失败"), true);
+    assert.equal(hasText("高危操作禁止手环直批：已开启"), true);
+    assert.equal(hasText("token-fragment"), false);
+    renameError = new Error("test write failure");
+    await event.onUiEvent("input_server_url", "CHANGE", "https://example.test");
+    assert.equal(hasText("写入本地配置失败"), true);
+    assert.equal(hasText("https://example.test"), true);
+    assert.equal(readFileSync(configFile, "utf8"), '{"accessToken":"token-fragment"');
+    assert.throws(() => readFileSync(join(pluginDir, "t3-band-config.tmp")), { code: "ENOENT" });
+    renameError = undefined;
+    await event.onUiEvent("btn_clear_token", "CLICK", "");
+    assert.equal(hasText("写入本地配置失败"), false);
+    assert.equal(JSON.parse(readFileSync(configFile, "utf8")).serverUrl, "https://example.test");
+  } finally {
+    renameError = undefined;
+    devices = [{ name: "Mi Band 10 Pro", addr: "new-band" }];
+  }
 });
 
 test("AstroBox v4 entrypoints contain thrown errors and rejected pairing requests", async (t) => {
