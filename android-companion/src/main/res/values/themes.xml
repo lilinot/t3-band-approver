@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.T3BandApprover" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/t3_blue</item>
+        <item name="colorPrimaryVariant">@color/t3_blue_dark</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/t3_blue</item>
+        <item name="android:colorBackground">@color/t3_background</item>
+        <item name="android:textColorPrimary">@color/t3_text</item>
+        <item name="android:textColorSecondary">@color/t3_text_secondary</item>
+        <item name="android:statusBarColor">@color/t3_background</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

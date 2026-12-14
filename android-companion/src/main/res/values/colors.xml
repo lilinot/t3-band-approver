@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="t3_blue">#2563EB</color>
+    <color name="t3_blue_dark">#1E40AF</color>
+    <color name="t3_background">#F8FAFC</color>
+    <color name="t3_card">#FFFFFF</color>
+    <color name="t3_text">#0F172A</color>
+    <color name="t3_text_secondary">#475569</color>
+    <color name="t3_border">#E2E8F0</color>
+    <color name="t3_log_text">#E2E8F0</color>
+    <color name="risk_high">#B91C1C</color>
+    <color name="risk_medium">#B45309</color>
+    <color name="risk_low">#15803D</color>
+    <color name="risk_locked">#475569</color>
+</resources>

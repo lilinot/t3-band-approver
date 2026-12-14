@@ -1,3 +1,8 @@
+# Legacy AstroBox / Mi Fitness probe workflow.
+#
+# Frozen for the V2 companion line. Kept so existing .abp, .rpk and probe
+# artifacts remain reproducible. The actively maintained pipeline lives in
+# build-v2-companion.yml.
 name: Build Deliverables (.abp & .rpk)
 
 on:

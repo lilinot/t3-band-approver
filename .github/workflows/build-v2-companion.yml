@@ -1,0 +1,204 @@
+# Build the V2 Android companion APK and the matching Xiaomi Vela RPK.
+#
+# Both artifacts are signed by the SAME certificate. When the repository has
+# the persistent signing secrets configured the certificate is stable across
+# runs; otherwise this workflow generates a throwaway dev certificate and
+# marks the run as `dev-ephemeral` in cert-sha256.txt.
+name: Build V2 Companion (APK + RPK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android-companion/**'
+      - 'watch-app/**'
+      - 'shared/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'dev-sim/**'
+      - '.github/workflows/build-v2-companion.yml'
+
+env:
+  XIAOMI_SDK_ZIP: 'https://cdn.cnbj3-fusion.fds.api.mi-img.com/quickapp-vela/interconnect_dev_test_demo.zip'
+  XIAOMI_SDK_SHA256: '9c40fd1c5409bb948523d503af71e2978ae522c35636afe7d64f474c0f6bc195'
+
+jobs:
+  test-node:
+    name: Node contract & simulator tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify generated watch protocol is in sync
+        run: node scripts/sync-watch-protocol.mjs --check
+      - name: Run unit & end-to-end tests
+        run: npm test
+
+  test-android:
+    name: Kotlin JVM unit tests (117 + 40 vectors)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Fetch and verify the official Xiaomi Wearable SDK 1.4
+        run: |
+          curl --fail --location --silent --show-error --retry 2 --max-time 90 \
+            "$XIAOMI_SDK_ZIP" --output "$RUNNER_TEMP/xiaomi-interconnect.zip"
+          mkdir -p android-companion/libs
+          sdk=android-companion/libs/xms-wearable-lib_1.4_release.aar
+          unzip -p "$RUNNER_TEMP/xiaomi-interconnect.zip" "interconnect_dev_test_demo/libs/${sdk##*/}" > "$sdk"
+          echo "$XIAOMI_SDK_SHA256  $sdk" | sha256sum --check --strict
+      - name: Run Kotlin JVM unit tests
+        run: gradle --no-daemon -p android-companion testDebugUnitTest
+
+  build-v2-signed-pair:
+    name: Build signed APK + RPK pair
+    needs: [ test-node, test-android ]
+    runs-on: ubuntu-latest
+    env:
+      SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+      SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Fetch and verify the official Xiaomi Wearable SDK 1.4
+        run: |
+          curl --fail --location --silent --show-error --retry 2 --max-time 90 \
+            "$XIAOMI_SDK_ZIP" --output "$RUNNER_TEMP/xiaomi-interconnect.zip"
+          mkdir -p android-companion/libs
+          sdk=android-companion/libs/xms-wearable-lib_1.4_release.aar
+          unzip -p "$RUNNER_TEMP/xiaomi-interconnect.zip" "interconnect_dev_test_demo/libs/${sdk##*/}" > "$sdk"
+          echo "$XIAOMI_SDK_SHA256  $sdk" | sha256sum --check --strict
+      - name: Install watch-app dependencies
+        run: npm --prefix watch-app ci --no-audit --no-fund
+      - name: Resolve signing material (persistent or ephemeral)
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p watch-app/sign/release watch-app/sign/debug
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ] && [ -n "${SIGNING_PASSWORD:-}" ] && [ -n "${SIGNING_ALIAS:-}" ]; then
+            mode='release-persistent'
+            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/companion.p12"
+            chmod 600 "$RUNNER_TEMP/companion.p12"
+            openssl pkcs12 -in "$RUNNER_TEMP/companion.p12" -nocerts -nodes \
+              -passin env:SIGNING_PASSWORD -out "$RUNNER_TEMP/private-raw.pem"
+            openssl pkcs12 -in "$RUNNER_TEMP/companion.p12" -nokeys -clcerts \
+              -passin env:SIGNING_PASSWORD -out "$RUNNER_TEMP/cert-raw.pem"
+            awk '/-----BEGIN (RSA )?PRIVATE KEY-----/{f=1} f{print} /-----END (RSA )?PRIVATE KEY-----/{exit}' \
+              "$RUNNER_TEMP/private-raw.pem" > watch-app/sign/release/private.pem
+            awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{exit}' \
+              "$RUNNER_TEMP/cert-raw.pem" > watch-app/sign/release/certificate.pem
+            if [ ! -s watch-app/sign/release/private.pem ] || [ ! -s watch-app/sign/release/certificate.pem ]; then
+              echo 'Failed to extract a private key and certificate from SIGNING_KEYSTORE_B64' >&2
+              exit 1
+            fi
+          else
+            mode='dev-ephemeral'
+            SIGNING_PASSWORD="$(openssl rand -hex 24)"
+            SIGNING_ALIAS='companion'
+            export SIGNING_PASSWORD SIGNING_ALIAS
+            openssl req -newkey rsa:2048 -nodes -x509 -sha256 -days 3650 \
+              -keyout watch-app/sign/release/private.pem \
+              -out watch-app/sign/release/certificate.pem \
+              -subj '/CN=com.t3band.approver/O=T3 Band Approver Companion'
+            openssl pkcs12 -export \
+              -inkey watch-app/sign/release/private.pem \
+              -in watch-app/sign/release/certificate.pem \
+              -out "$RUNNER_TEMP/companion.p12" \
+              -name "$SIGNING_ALIAS" -passout env:SIGNING_PASSWORD
+          fi
+          cp watch-app/sign/release/private.pem watch-app/sign/debug/private.pem
+          cp watch-app/sign/release/certificate.pem watch-app/sign/debug/certificate.pem
+          {
+            echo "SIGNING_MODE=$mode"
+            echo "SIGNING_PASSWORD=$SIGNING_PASSWORD"
+            echo "SIGNING_ALIAS=$SIGNING_ALIAS"
+            echo "COMPANION_KEYSTORE=$RUNNER_TEMP/companion.p12"
+            echo "COMPANION_SIGNING_PASSWORD=$SIGNING_PASSWORD"
+            echo "COMPANION_KEY_ALIAS=$SIGNING_ALIAS"
+          } >> "$GITHUB_ENV"
+      - name: Build signed watch RPK
+        run: npm --prefix watch-app run release
+      - name: Build signed companion APK
+        run: gradle --no-daemon -p android-companion assembleRelease
+      - name: Assert APK and RPK share the exact same certificate
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/v2-companion"
+          mkdir -p "$out"
+          apk="$out/T3-Band-Approver-Companion-0.2.0.apk"
+          rpk="$out/com.t3band.approver.v2.0.2.0.rpk"
+          cp android-companion/build/outputs/apk/release/android-companion-release.apk "$apk"
+          rpk_src="$(find watch-app/dist -maxdepth 1 -type f -name '*.rpk' | sort | head -n 1)"
+          [ -n "$rpk_src" ] || { echo 'No RPK produced by watch-app' >&2; exit 1; }
+          cp "$rpk_src" "$rpk"
+
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          apk_certs="$("$apksigner" verify --print-certs "$apk" |
+            awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest: / {print tolower($2)}')"
+          [ "$(printf '%s\n' "$apk_certs" | sed '/^$/d' | wc -l)" -eq 1 ] || {
+            echo "Expected exactly one APK signer, got: $apk_certs" >&2
+            exit 1
+          }
+          apk_cert="$(printf '%s\n' "$apk_certs" | sed '/^$/d' | head -n 1)"
+          rpk_cert="$(node scripts/rpk-signer-sha256.mjs "$rpk")"
+          generated_cert="$(openssl x509 -in watch-app/sign/release/certificate.pem -outform DER |
+            sha256sum | cut -d ' ' -f 1)"
+          rpk_cert="$(printf '%s' "$rpk_cert" | tr 'A-F' 'a-f')"
+          generated_cert="$(printf '%s' "$generated_cert" | tr 'A-F' 'a-f')"
+          for cert in "$apk_cert" "$rpk_cert" "$generated_cert"; do
+            if [ "${#cert}" -ne 64 ]; then
+              echo "Certificate digest is not 64 hex chars: $cert" >&2
+              exit 1
+            fi
+            case "$cert" in
+              *[!a-f0-9]*)
+                echo "Certificate digest has non-hex characters: $cert" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$apk_cert" != "$rpk_cert" ] || [ "$rpk_cert" != "$generated_cert" ]; then
+            echo "Signing certificate mismatch. APK=$apk_cert RPK=$rpk_cert Generated=$generated_cert" >&2
+            exit 1
+          fi
+          {
+            echo "mode=$SIGNING_MODE"
+            echo "cert_sha256=$apk_cert"
+          } > "$out/cert-sha256.txt"
+          cat "$out/cert-sha256.txt"
+      - name: Upload signed pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3-Band-Approver-v2-companion
+          path: ${{ runner.temp }}/v2-companion/
+          if-no-files-found: error

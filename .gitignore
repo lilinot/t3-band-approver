@@ -19,3 +19,8 @@ build/
 .gradle/
 android-probe/local.properties
 .DS_Store
+
+# android-companion: the Xiaomi Wearable SDK AAR is downloaded and verified in CI
+android-companion/build/
+android-companion/.gradle/
+android-companion/libs/*.aar
