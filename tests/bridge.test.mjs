@@ -291,25 +291,34 @@ test("bridge paginates the watch state and keeps the total phone-owned", () => {
   assert.equal(page3.items.length, 1);
 });
 
-test("syncedAt keeps refreshing while the link stays online", () => {
+test("syncedAt only advances on real server frames", () => {
   const { bridge, frames, watchPackets } = createBridge();
   assert.equal(bridge.connect(), true);
   const shellSubId = frames[0].id;
   sendFrame(bridge, snapshotFrame(shellSubId, []));
   assert.equal(bridge.firstSnapshotSeen, true);
 
-  // Pretend the last confirmation was over a minute ago: a live push must
-  // refresh syncedAt instead of leaving the band locked out of approving.
+  // Pretend the last server confirmation was over a minute ago: a local push
+  // must not fabricate freshness and hide an upstream outage.
   const stale = Date.now() - 61_000;
   bridge.syncedAt = stale;
   bridge.pushStateToWatch();
   const pushed = lastState(watchPackets);
   assert.equal(pushed.online, true);
-  assert.ok(pushed.syncedAt > stale, "state push refreshes syncedAt while online");
+  assert.equal(pushed.syncedAt, stale, "a local push must not mint freshness");
 
-  // A server PING is proof of life too.
-  bridge.syncedAt = stale;
+  // A real server frame is proof of life.
   sendFrame(bridge, { _tag: "Ping" });
   assert.ok(bridge.syncedAt > stale, "server activity refreshes syncedAt");
   assert.equal(lastState(watchPackets).online, true);
+
+  // A watch sync on a stale link probes the server instead of re-stamping.
+  bridge.syncedAt = stale;
+  const sentBefore = frames.length;
+  bridge.handleWatchMessage({ v: 2, t: "sync" });
+  assert.ok(
+    frames.slice(sentBefore).some((frame) => frame._tag === "Ping"),
+    "watch sync probes a stale upstream",
+  );
+  assert.equal(lastState(watchPackets).syncedAt, stale, "sync push reports the real server time");
 });

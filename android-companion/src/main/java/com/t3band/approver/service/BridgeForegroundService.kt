@@ -81,7 +81,27 @@ class BridgeForegroundService : Service(), CompanionRuntime.Listener {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                CompanionRuntime.start()
+                val runtimeStarted = try {
+                    CompanionRuntime.start()
+                } catch (error: Exception) {
+                    CompanionRuntime.log("\u542f\u52a8 T3 \u8fd0\u884c\u65f6\u5931\u8d25: ${error.message}")
+                    false
+                }
+                if (!runtimeStarted) {
+                    // No usable config / connection: never keep a foreground
+                    // service alive that has nothing to do.
+                    CompanionRuntime.stop()
+                    running = false
+                    CompanionRuntime.isServiceRunning = false
+                    broadcastStatus()
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {
+                        // ignore: we are already shutting down
+                    }
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 broadcastStatus()
             }
         }

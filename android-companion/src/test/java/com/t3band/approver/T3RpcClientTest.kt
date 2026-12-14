@@ -2,6 +2,8 @@ package com.t3band.approver
 
 import com.t3band.approver.t3.DecisionResult
 import com.t3band.approver.t3.DecisionOutcome
+import com.t3band.approver.t3.RevGuardEvaluation
+import com.t3band.approver.t3.RevGuardResult
 import com.t3band.approver.t3.RpcTransport
 import com.t3band.approver.t3.RpcTransportFactory
 import com.t3band.approver.t3.RpcTransportListener
@@ -135,6 +137,48 @@ class T3RpcClientTest {
     @Test(expected = SecurityException::class)
     fun urlWithUserInfoIsRejected() {
         T3RpcClient.normalizeEndpoints("https://user:pass@t3.example.test", false)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun urlWithEmptyQueryIsRejected() {
+        T3RpcClient.normalizeEndpoints("https://t3.example.test?", false)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun urlWithEmptyFragmentIsRejected() {
+        T3RpcClient.normalizeEndpoints("https://t3.example.test#", false)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun urlWithEmptyUserInfoIsRejected() {
+        T3RpcClient.normalizeEndpoints("https://@t3.example.test", false)
+    }
+
+    @Test
+    fun respondIfRevMatchesRejectsAStaleRevisionWithoutDispatching() {
+        val factory = FakeTransportFactory()
+        val client = newClient(factory)
+        val subscriptionId = connectAndOpen(factory, client)
+        factory.fireText(snapshotChunk(subscriptionId, JSONArray().put(thread("t1", "r1"))))
+        val pending = client.pendingApprovals().single()
+
+        var outcomes = 0
+        val result = client.respondIfRevMatches(
+            threadId = pending.threadId,
+            requestId = pending.requestId,
+            expectedRev = "ffffffffffffffff",
+            decision = "accept",
+            opId = "op-stale",
+            evaluate = { RevGuardEvaluation("0123456789abcdef") },
+            onOutcome = { outcomes += 1 },
+        )
+
+        assertEquals(RevGuardResult.RevMismatch, result)
+        assertEquals(0, outcomes)
+        assertTrue(
+            "a stale revision must never be dispatched",
+            factory.sent.none { it.contains("orchestration.dispatchCommand") },
+        )
     }
 
     // ------------------------------------------------------------------

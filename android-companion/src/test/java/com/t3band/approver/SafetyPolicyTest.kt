@@ -5,14 +5,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * Locks SafetyPolicy.kt to shared/safety.mjs through the 126 shared vectors.
+ * Locks SafetyPolicy.kt to shared/safety.mjs through the 132 shared vectors.
  */
 class SafetyPolicyTest {
 
     @Test
     fun allSafetyVectorsMatch() {
         val vectors = TestFixtures.jsonArray("safety-vectors.json")
-        assertEquals("safety 向量数量", 126, vectors.length())
+        assertEquals("safety 向量数量", 132, vectors.length())
 
         for (index in 0 until vectors.length()) {
             val vector = vectors.getJSONObject(index)

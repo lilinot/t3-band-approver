@@ -69,8 +69,21 @@ const PRIVILEGE_RULES = [
   { re: /\bStart-Process\b/i, code: "privilege_escalation" },
 ];
 
-const SENSITIVE_PATH_RE =
-  /(?:^|[^a-z0-9])(?:\.env(?:\.[\w.-]+)?|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|\.pem|\.key|\.p12|\.jks|credentials|secrets?|tokens?|passwords?|cookies?)(?=$|[^a-z0-9])/i;
+// JavaScript's \s is Unicode-aware while Java's default \s is ASCII-only, so
+// the exact whitespace set is spelled out once and mirrored in SafetyPolicy.kt.
+const WS =
+  "\\t\\n\\x0B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF";
+
+// Any ordinary file whose *suffix* is sensitive must block, regardless of the
+// letters that precede the dot (`git diff sample.key` must not slip through a
+// `\b`-style boundary). Credential words keep a word-ish boundary so
+// `app-credentials.json` matches while `tokenizer` does not.
+const SENSITIVE_PATH_RE = new RegExp(
+  `(?:^|[^\\w.-])[^${WS}"'\`]*\\.(?:env|npmrc|pypirc|netrc|pem|key|p12|pfx|jks|keystore)(?:\\.[^${WS}"'\`]*)?(?=$|[^\\w.-])` +
+    `|(?:^|[^\\w.-])(?:id_rsa|id_ed25519)(?=$|[^a-z0-9])` +
+    `|(?:^|[^a-z0-9])(?:credentials|secrets?|tokens?|passwords?|cookies?)(?=$|[^a-z0-9])`,
+  "i",
+);
 
 const DESTRUCTIVE_RULES = [
   {
@@ -393,6 +406,9 @@ function detectHardReject(rawPrompt, rawHaystack, args) {
     return "unsafe_character";
   }
   if (SHELL_SPECIAL_RE.test(rawPrompt)) return "unsafe_character";
+  // A backslash escape means the policy tokenizer and the real shell can
+  // disagree about where a token ends, so fail closed instead of guessing.
+  if (rawPrompt.includes("\\")) return "unsafe_character";
   const program = String(args[0] || "");
   if (program.includes("/") || program.includes("\\")) return "path_command";
   return null;

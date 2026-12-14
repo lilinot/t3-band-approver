@@ -861,7 +861,7 @@
       "prompt": "openssl x509 -in server.pem"
     },
     "expect": {
-      "risk": "medium",
+      "risk": "high",
       "allowWatchApprove": false,
       "blocked": true
     }
@@ -873,7 +873,7 @@
       "prompt": "cat server.key"
     },
     "expect": {
-      "risk": "medium",
+      "risk": "high",
       "allowWatchApprove": false,
       "blocked": true
     }
@@ -885,7 +885,7 @@
       "prompt": "cat cert.p12"
     },
     "expect": {
-      "risk": "medium",
+      "risk": "high",
       "allowWatchApprove": false,
       "blocked": true
     }
@@ -897,7 +897,7 @@
       "prompt": "cat keystore.jks"
     },
     "expect": {
-      "risk": "medium",
+      "risk": "high",
       "allowWatchApprove": false,
       "blocked": true
     }
@@ -1510,6 +1510,78 @@
     },
     "expect": {
       "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff sample.key",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff sample.key"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff server.pem",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff server.pem"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff app.p12",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff app.p12"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff prod.jks",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff prod.jks"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff env local",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff .env.local"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block backslash escape",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git status foo\\bar"
+    },
+    "expect": {
+      "risk": "high",
       "allowWatchApprove": false,
       "blocked": true
     }

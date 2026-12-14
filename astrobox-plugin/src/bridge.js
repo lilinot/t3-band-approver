@@ -16,6 +16,7 @@ import { T3ApprovalClient, normalizeT3Endpoints } from "./t3-rpc.js";
 const FOCUS_NOTIFY_ID = 90301;
 const WS_EVENT_NAME = "t3_ws";
 const RECONNECT_TIMER_PAYLOAD = "t3_reconnect";
+const SERVER_FRESHNESS_PROBE_MS = 10000;
 
 /**
  * Coordinates:
@@ -67,6 +68,7 @@ export class T3BandBridge {
     this.lastNotifiedIds = "";
     this.logs = [];
     this.pendingDecisions = new Map();
+    this.pendingAliases = new Map();
 
     this.t3 = new T3ApprovalClient({
       sendFrame: (jsonText) => this._sendWsFrame(jsonText),
@@ -125,6 +127,7 @@ export class T3BandBridge {
     this.seq = 0;
     this.watchPage = 1;
     this.pendingDecisions.clear();
+    this.pendingAliases.clear();
   }
 
   connect() {
@@ -297,6 +300,16 @@ export class T3BandBridge {
       if (!this.wsConnected && !this.manualDisconnect && this.config.serverUrl && this.config.accessToken) {
         this.connect();
       } else {
+        // A band-driven sync must not fabricate freshness: only real upstream
+        // frames advance syncedAt. If the last confirmed server activity is
+        // old, probe the server so the next state packet carries a real time.
+        if (
+          this.wsConnected &&
+          this.firstSnapshotSeen &&
+          Date.now() - this.syncedAt > SERVER_FRESHNESS_PROBE_MS
+        ) {
+          this.t3.ping();
+        }
         this.pushStateToWatch(undefined, 1);
       }
       return;
@@ -396,6 +409,21 @@ export class T3BandBridge {
     }
 
     this._log(`收到手环批阅 [${decision}] -> ${truncateText(target.prompt, 36)}`);
+    // Duplicate while the original is still in flight: never drop it
+    // silently. A retransmitted opId is already wired to its callback; a new
+    // opId is aliased so the completion ack resolves its UI too.
+    if (this.pendingDecisions.has(opId)) {
+      this._log(`\u5ba1\u6279\u63d0\u4ea4\u4ecd\u5728\u9014\uff0c\u5ffd\u7565\u91cd\u590d opId: ${opId}`);
+      return;
+    }
+    const requestKey = `${target.threadId}\u0000${target.requestId}`;
+    const existingOpId = [...this.pendingDecisions.entries()]
+      .find(([, p]) => `${p.threadId}\u0000${p.requestId}` === requestKey)?.[0];
+    if (existingOpId && existingOpId !== opId) {
+      this.pendingAliases.set(opId, existingOpId);
+      this._log(`\u5ba1\u6279\u5df2\u5728\u9014\uff0c\u91cd\u590d\u63d0\u4ea4\u5df2\u5173\u8054\u539f\u8bf7\u6c42: ${opId}`);
+      return;
+    }
     this.pendingDecisions.set(opId, {
       requestId: target.requestId,
       threadId: target.threadId,
@@ -413,7 +441,6 @@ export class T3BandBridge {
 
   _handleApprovalsUpdated() {
     const items = this.getEnrichedApprovals();
-    this.syncedAt = Date.now();
     this.pushStateToWatch(items);
     this._syncNotification(items);
     this.host.onStateChange?.();
@@ -422,6 +449,13 @@ export class T3BandBridge {
   _handleDecisionResult(result) {
     const pending = result.opId ? this.pendingDecisions.get(result.opId) : null;
     if (pending) this.pendingDecisions.delete(result.opId);
+    const aliases = [];
+    if (result.opId) {
+      for (const [alias, canonical] of this.pendingAliases) {
+        if (canonical === result.opId) aliases.push(alias);
+      }
+      for (const alias of aliases) this.pendingAliases.delete(alias);
+    }
 
     const compactId = pending ? pending.compactId : compactKey(result.requestId);
     const rev = pending ? pending.rev : "";
@@ -446,6 +480,15 @@ export class T3BandBridge {
       status,
       msg: result.message || "",
     });
+    for (const alias of aliases) {
+      this._sendAckToWatch({
+        id: compactId,
+        rev,
+        opId: alias,
+        status,
+        msg: result.message || "",
+      });
+    }
     this._handleApprovalsUpdated();
   }
 
@@ -454,11 +497,8 @@ export class T3BandBridge {
     const items = precomputedItems ?? this.getEnrichedApprovals();
     const targetPage = typeof page === "number" ? page : this.watchPage;
     this.watchPage = targetPage;
-    // Mirror the Kotlin coordinator: a live link keeps syncedAt fresh on every
-    // push, while hasFirstSnapshot only marks the initial online transition.
-    if (this.wsConnected && this.firstSnapshotSeen) {
-      this.syncedAt = Date.now();
-    }
+    // syncedAt is advanced only by onSnapshotSeen/onServerActivity (real T3
+    // upstream frames); a local push must not mask an upstream that went quiet.
     const packet = buildStatePacket({
       online: this.wsConnected && this.firstSnapshotSeen,
       syncedAt: this.syncedAt,

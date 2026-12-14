@@ -322,18 +322,22 @@ class MainActivity : AppCompatActivity(), CompanionRuntime.Listener {
         CompanionRuntime.updateServerUrl(url)
         btnExchangeToken.isEnabled = false
         lifecycleScope.launch {
-            val result = CompanionRuntime.exchangePairingCode(code)
-            btnExchangeToken.isEnabled = true
-            result.onSuccess {
-                toast("Token 已换取并加密保存")
-            }.onFailure {
-                toast("换取失败: ${it.message}")
+            try {
+                val result = CompanionRuntime.exchangePairingCode(code)
+                result.onSuccess {
+                    toast("Token \u5df2\u6362\u53d6\u5e76\u52a0\u5bc6\u4fdd\u5b58")
+                }.onFailure {
+                    toast("\u6362\u53d6\u5931\u8d25: ${it.message}")
+                }
+                etPairingCode.setText("")
+                refreshUi()
+            } finally {
+                // Whatever happens (failure, cancellation, config change) the
+                // button must never stay disabled and strand the user.
+                btnExchangeToken.isEnabled = true
             }
-            etPairingCode.setText("")
-            refreshUi()
         }
     }
-
     private fun onPhoneDecision(pending: PendingApproval, decision: String, expectedRev: String) {
         val result = CompanionRuntime.decideFromPhone(
             pending.threadId,

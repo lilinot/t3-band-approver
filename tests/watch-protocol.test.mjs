@@ -35,6 +35,7 @@ const pageFactory = runInNewContext(`(${pageDefinition})`, {});
 function createHarness({ now = 1_800_000_000_000, readyStatus = 1 } = {}) {
   const sent = [];
   const timeouts = new Map();
+  const delays = new Map();
   const intervals = new Map();
   let timerId = 0;
   const conn = {
@@ -64,13 +65,15 @@ function createHarness({ now = 1_800_000_000_000, readyStatus = 1 } = {}) {
     interconnect: { instance: () => conn },
     vibrator: { vibrate() {} },
     Date: { now: () => now },
-    setTimeout(callback) {
+    setTimeout(callback, delay) {
       const id = ++timerId;
       timeouts.set(id, callback);
+      delays.set(id, delay);
       return id;
     },
     clearTimeout(id) {
       timeouts.delete(id);
+      delays.delete(id);
     },
     setInterval(callback) {
       const id = ++timerId;
@@ -91,7 +94,7 @@ function createHarness({ now = 1_800_000_000_000, readyStatus = 1 } = {}) {
       },
     });
   }
-  return { view, conn, sent, timeouts, intervals, now };
+  return { view, conn, sent, timeouts, delays, intervals, now };
 }
 
 function makeItem(overrides = {}) {
@@ -339,14 +342,17 @@ test("acks with a stale revision are ignored", () => {
 });
 
 test("submit timeout clears the lock and reports it", () => {
-  const { view, timeouts } = createHarness();
+  const { view, timeouts, delays } = createHarness();
   const item = makeItem({ acts: ["decline"] });
   view.items = [item];
   view.currentIndex = 0;
   view.conn = { send() {} };
   view.submitDecision("decline");
   assert.equal(view.submitting, true);
-  const callback = [...timeouts.values()][0];
+  const [timerId] = [...timeouts.keys()];
+  // 18s covers the Android 15s RPC TTL plus ~3s of BLE transfer slack.
+  assert.equal(delays.get(timerId), 18000);
+  const callback = timeouts.get(timerId);
   callback();
   assert.equal(view.submitting, false);
   assert.equal(view.pendingOpId, null);

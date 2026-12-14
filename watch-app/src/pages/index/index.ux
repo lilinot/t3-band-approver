@@ -1031,6 +1031,7 @@
         clearTimeout(this.submitTimer)
         this.submitTimer = null
       }
+      // 18s = Android 15s RPC TTL + ~3s BLE transfer slack.
       this.submitTimer = setTimeout(() => {
         if (this.submitting) {
           this.submitting = false
@@ -1038,7 +1039,7 @@
           this.bannerText = '等待手机响应超时，请刷新'
         }
         this.submitTimer = null
-      }, 8000)
+      }, 18000)
       this.conn.send({
         data: payload,
         success: () => {},

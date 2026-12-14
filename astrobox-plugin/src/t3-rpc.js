@@ -34,12 +34,28 @@ export function normalizeT3Endpoints(rawUrl) {
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     trimmed = `https://${trimmed}`;
   }
+  const scheme = trimmed.slice(0, trimmed.indexOf("://")).toLowerCase();
+  if (!["http", "https", "ws", "wss"].includes(scheme)) {
+    throw new Error(`仅支持 http(s)/ws(s) 协议，拒绝 ${scheme}`);
+  }
+  // Reject query/fragment/user-info on the raw string. `https://host?`,
+  // `https://host#` and `https://@host` all parse with empty components and
+  // would otherwise slip through a parsed-URL check.
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error("T3 地址不得包含查询参数或片段");
+  }
+  const authorityStart = trimmed.indexOf("://") + 3;
+  const authorityEndRaw = trimmed.slice(authorityStart).search(/[/?#]/);
+  const authorityEnd = authorityEndRaw < 0 ? trimmed.length : authorityStart + authorityEndRaw;
+  if (trimmed.slice(authorityStart, authorityEnd).includes("@")) {
+    throw new Error("T3 地址不得包含用户名/密码凭据");
+  }
   // Strip trailing slashes and any existing /ws path
   const withoutTrailing = trimmed.replace(/\/+$/, "");
   const httpBase = withoutTrailing
     .replace(/^wss:\/\//i, "https://")
     .replace(/^ws:\/\//i, "http://")
-    .replace(/\/ws(\?.*)?$/i, "");
+    .replace(/\/ws$/i, "");
 
   const wsBase = httpBase
     .replace(/^https:\/\//i, "wss://")
@@ -138,33 +154,48 @@ export function extractApprovalDetail(projection, requestId) {
   if (!projection || typeof projection !== "object") return null;
 
   const candidateLists = [];
-  if (Array.isArray(projection.visibleTurnItems)) candidateLists.push(projection.visibleTurnItems);
-  if (Array.isArray(projection.items)) candidateLists.push(projection.items);
-  if (Array.isArray(projection.turnItems)) candidateLists.push(projection.turnItems);
+  if (Array.isArray(projection.runtimeRequests)) candidateLists.push(["runtimeRequests", projection.runtimeRequests]);
+  if (Array.isArray(projection.visibleTurnItems)) candidateLists.push(["visibleTurnItems", projection.visibleTurnItems]);
+  if (Array.isArray(projection.items)) candidateLists.push(["items", projection.items]);
+  if (Array.isArray(projection.turnItems)) candidateLists.push(["turnItems", projection.turnItems]);
   if (Array.isArray(projection.turns)) {
     for (const turn of projection.turns) {
-      if (Array.isArray(turn?.items)) candidateLists.push(turn.items);
+      if (Array.isArray(turn?.items)) candidateLists.push(["turns.items", turn.items]);
     }
   }
 
-  for (const list of candidateLists) {
+  // Every list is scanned: the same (threadId, requestId) can appear in more
+  // than one place, and `userOnly` must be the strict OR of all copies. An
+  // early return on the first hit could miss a `userOnly: true` in
+  // `runtimeRequests` and wrongly let the band approve it.
+  let found = null;
+  for (const [name, list] of candidateLists) {
     for (const entry of list) {
       const item = entry?.item ?? entry;
-      if (item && item.type === "approval_request" && item.requestId === requestId) {
-        return {
+      if (!item || item.requestId !== requestId) continue;
+      if (name !== "runtimeRequests" && item.type !== "approval_request") continue;
+      const userOnly = item.userOnly === true;
+      if (!found) {
+        found = {
           requestId: item.requestId,
           requestKind: item.requestKind || "permission",
           prompt: item.prompt || "",
           reason: item.reason || "",
-          userOnly: item.userOnly === true,
+          userOnly,
           pushHooks: item.pushHooks,
           options: item.options,
         };
+      } else {
+        // Merge instead of early-returning: a sparse `runtimeRequests` copy
+        // must not shadow the richer prompt/reason from the turn items.
+        if (userOnly) found.userOnly = true;
+        if (!found.prompt && item.prompt) found.prompt = item.prompt;
+        if (!found.reason && item.reason) found.reason = item.reason;
       }
     }
   }
 
-  return null;
+  return found;
 }
 
 /**
@@ -245,6 +276,15 @@ export class T3ApprovalClient {
   }
 
   /**
+   * Ask the server to prove liveness. The reply arrives as a `Pong` frame and
+   * refreshes `onServerActivity`, which is the only thing allowed to advance
+   * the band's `syncedAt` freshness.
+   */
+  ping() {
+    this.hooks.sendFrame(JSON.stringify({ _tag: "Ping" }));
+  }
+
+  /**
    * Feed a raw incoming WebSocket text frame into the RPC state machine.
    */
   handleTextFrame(rawText) {
@@ -269,6 +309,13 @@ export class T3ApprovalClient {
     if (tag === "Ping") {
       this.hooks.sendFrame(JSON.stringify({ _tag: "Pong" }));
       this.hooks.onServerActivity?.();
+      this._emitApprovals();
+      return;
+    }
+
+    if (tag === "Pong") {
+      this.hooks.onServerActivity?.();
+      this._emitApprovals();
       return;
     }
 
@@ -420,7 +467,9 @@ export class T3ApprovalClient {
       const parsed = pending.createdAt ? Date.parse(pending.createdAt) : NaN;
       if (Number.isFinite(parsed)) {
         pending = { ...pending, createdAtMs: parsed };
-        this.pendingCreatedAtFallback.delete(key);
+        // Persist the first valid createdAt so later updates that omit it keep
+        // the original timestamp instead of drifting the revision.
+        this.pendingCreatedAtFallback.set(key, parsed);
       } else {
         let fallback = this.pendingCreatedAtFallback.get(key);
         if (!Number.isFinite(fallback)) {

@@ -249,3 +249,58 @@ test("a missing createdAt resolves to one stable timestamp across re-reads", () 
   assert.ok(Number.isFinite(first) && first > 0);
   assert.equal(third, first);
 });
+
+test("userOnly is OR-merged across every matching detail list", () => {
+  const { client, frames, subscription } = startClient();
+  const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
+  const chunk = (...values) => send({ _tag: "Chunk", requestId: subscription, values });
+  const projectionFor = (threadId) =>
+    frames
+      .filter((f) => f.tag === "orchestration.getThreadProjection" && f.payload?.threadId === threadId)
+      .at(-1)?.id;
+
+  chunk({ kind: "snapshot", snapshot: { threads: [
+    { id: "thr_multi", pendingRuntimeRequest: { id: "req_multi", kind: "command" } },
+  ] } });
+
+  // The first matching entry (visibleTurnItems) is not userOnly, but the same
+  // request appears again in runtimeRequests with userOnly:true. The strict OR
+  // must win; an early return on the first hit would leak it to the band.
+  send({ _tag: "Exit", requestId: projectionFor("thr_multi"), exit: { _tag: "Success", value: {
+    runtimeRequests: [{ requestId: "req_multi", userOnly: true }],
+    visibleTurnItems: [{ item: {
+      type: "approval_request",
+      requestId: "req_multi",
+      requestKind: "command",
+      prompt: "dangerous",
+      userOnly: false,
+    } }],
+    turnItems: [],
+  } } });
+
+  const [approval] = client.getPendingApprovals();
+  assert.equal(approval.requestId, "req_multi");
+  assert.equal(approval.prompt, "dangerous");
+  assert.equal(approval.userOnly, true);
+});
+
+test("a first valid createdAt survives later updates that omit it", () => {
+  const { client, subscription } = startClient();
+  const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
+  const chunk = (...values) => send({ _tag: "Chunk", requestId: subscription, values });
+
+  chunk({ kind: "snapshot", snapshot: { threads: [{
+    id: "thr_ts",
+    pendingRuntimeRequest: { id: "req_ts", kind: "command", createdAt: "2026-01-02T03:04:05.000Z" },
+  }] } });
+  const expected = Date.parse("2026-01-02T03:04:05.000Z");
+  assert.equal(client.getPendingApprovals()[0].createdAtMs, expected);
+
+  // A later thread.updated drops createdAt; the original timestamp must be
+  // retained so the derived revision never drifts.
+  chunk({ kind: "thread.updated", thread: {
+    id: "thr_ts",
+    pendingRuntimeRequest: { id: "req_ts", kind: "command" },
+  } });
+  assert.equal(client.getPendingApprovals()[0].createdAtMs, expected);
+});

@@ -13,12 +13,13 @@ import com.t3band.approver.wear.PingProbeReport
 import com.t3band.approver.wear.XiaomiMiWearTransport
 import com.xiaomi.xms.wearable.node.Node
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.coroutines.coroutineContext
 
 /**
  * Process-wide companion runtime.
@@ -55,6 +56,12 @@ object CompanionRuntime {
     /** The pairing exchange currently in flight, cancelled on config changes. */
     @Volatile
     private var pairingJob: Job? = null
+
+    /**
+     * Pairing runs on its own supervisor scope so cancelling a pairing never
+     * cancels the caller's UI coroutine (and vice versa).
+     */
+    private val pairingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var store: SecureConfigStore
         private set
@@ -213,7 +220,7 @@ object CompanionRuntime {
 
     suspend fun exchangePairingCode(code: String): Result<T3RpcClient.PairingResult> {
         if (!initialized) {
-            return Result.failure(IllegalStateException("伴侣运行时尚未初始化"))
+            return Result.failure(IllegalStateException("\u4f34\u4fa3\u8fd0\u884c\u65f6\u5c1a\u672a\u521d\u59cb\u5316"))
         }
         // Snapshot the endpoint + version before the network round-trip so the
         // result can be rejected atomically if the URL changes meanwhile.
@@ -221,12 +228,14 @@ object CompanionRuntime {
         val versionSnapshot = store.configVersion
         val allowInsecure = store.allowInsecureLanHttp
         if (urlSnapshot.isBlank()) {
-            return Result.failure(IllegalStateException("请先填写 T3 地址"))
+            return Result.failure(IllegalStateException("\u8bf7\u5148\u586b\u5199 T3 \u5730\u5740"))
         }
-        val job = coroutineContext[Job]
+        // The exchange runs on a runtime-owned supervisor scope, not the
+        // caller's Job: cancelling a pairing (config change) can no longer
+        // cancel MainActivity's UI coroutine, and cancelling the UI cannot
+        // abort a token exchange that is already saving its result.
         pairingJob?.cancel()
-        pairingJob = job
-        return withContext(Dispatchers.IO) {
+        val job = pairingScope.async {
             try {
                 val result = T3RpcClient.exchangePairingCode(
                     serverUrl = urlSnapshot,
@@ -239,29 +248,39 @@ object CompanionRuntime {
                     result.accessToken,
                 )
                 if (!saved) {
-                    log("配对结果已作废：T3 地址或配置在配对期间发生变化")
+                    log("\u914d\u5bf9\u7ed3\u679c\u5df2\u4f5c\u5e9f\uff1aT3 \u5730\u5740\u6216\u914d\u7f6e\u5728\u914d\u5bf9\u671f\u95f4\u53d1\u751f\u53d8\u5316")
                     notifyChanged()
-                    return@withContext Result.failure(
-                        IllegalStateException("T3 地址已变更，配对结果已作废，请重新配对"),
+                    return@async Result.failure(
+                        IllegalStateException("T3 \u5730\u5740\u5df2\u53d8\u66f4\uff0c\u914d\u5bf9\u7ed3\u679c\u5df2\u4f5c\u5e9f\uff0c\u8bf7\u91cd\u65b0\u914d\u5bf9"),
                     )
                 }
-                log("已换取并加密保存 Token（作用域: ${result.scope}）")
+                log("\u5df2\u6362\u53d6\u5e76\u52a0\u5bc6\u4fdd\u5b58 Token\uff08\u4f5c\u7528\u57df: ${result.scope}\uff09")
                 notifyChanged()
                 Result.success(result)
             } catch (error: CancellationException) {
-                log("配对已取消")
+                log("\u914d\u5bf9\u5df2\u53d6\u6d88")
                 notifyChanged()
                 throw error
             } catch (error: Exception) {
-                log("换取 Token 失败: ${error.message}")
+                log("\u6362\u53d6 Token \u5931\u8d25: ${error.message}")
                 notifyChanged()
                 Result.failure(error)
-            } finally {
-                if (pairingJob === job) pairingJob = null
             }
         }
+        pairingJob = job
+        return try {
+            job.await()
+        } catch (error: CancellationException) {
+            if (job.isCancelled) {
+                // Only the pairing itself was cancelled; the caller stays alive.
+                Result.failure(IllegalStateException("\u914d\u5bf9\u5df2\u53d6\u6d88"))
+            } else {
+                throw error
+            }
+        } finally {
+            if (pairingJob === job) pairingJob = null
+        }
     }
-
     fun clearToken() {
         if (!initialized) return
         pairingJob?.cancel()

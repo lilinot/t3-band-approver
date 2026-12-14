@@ -6,7 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import java.net.URI
+import com.t3band.approver.t3.T3RpcClient
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -137,7 +137,7 @@ class SecureConfigStore(context: Context) {
     /** True when an encrypted token is present. Never decrypts for display. */
     fun hasToken(): Boolean = !prefs.getString(KEY_ACCESS_TOKEN, null).isNullOrEmpty()
 
-    fun accessToken(): String? {
+    fun accessToken(): String? = synchronized(ioLock) {
         val stored = prefs.getString(KEY_ACCESS_TOKEN, null) ?: return null
         val aad = normalizeServerUrl(serverUrl)
         val plain = try {
@@ -157,11 +157,11 @@ class SecureConfigStore(context: Context) {
             null
         }
         if (plain == null) {
-            synchronized(ioLock) {
-                prefs.edit().remove(KEY_ACCESS_TOKEN).commit()
-            }
+            // Still under ioLock: a concurrent save cannot slip a fresh token
+            // in between the failed decrypt and this cleanup.
+            prefs.edit().remove(KEY_ACCESS_TOKEN).commit()
         }
-        return plain
+        plain
     }
 
     /**
@@ -282,27 +282,20 @@ class SecureConfigStore(context: Context) {
         return String(cipher.doFinal(cipherText), Charsets.UTF_8)
     }
 
+    /**
+     * The exact canonical endpoint [T3RpcClient] connects to. Sharing that one
+     * function keeps the stored URL, the GCM AAD and the live connection in
+     * lock-step, so a token can never be bound to a subtly different string.
+     */
     private fun normalizeServerUrl(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        val withScheme = if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(trimmed)) {
-            trimmed
-        } else {
-            "https://" + trimmed
-        }
         return try {
-            val uri = URI(withScheme)
-            val scheme = when (uri.scheme?.lowercase()) {
-                "ws" -> "http"
-                "wss" -> "https"
-                else -> uri.scheme?.lowercase()
-            } ?: return withScheme.trimEnd('/')
-            val host = uri.host?.lowercase() ?: return withScheme.trimEnd('/')
-            val port = if (uri.port > 0) ":" + uri.port else ""
-            val path = (uri.path ?: "").trimEnd('/')
-            scheme + "://" + host + port + path
+            T3RpcClient.canonicalServerBaseUrl(trimmed)
         } catch (_: Exception) {
-            withScheme.trimEnd('/')
+            // Invalid input has no canonical endpoint; keep a deterministic
+            // fallback so a read and a write still agree with each other.
+            trimmed.trimEnd('/')
         }
     }
 }

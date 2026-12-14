@@ -41,6 +41,13 @@ class T3RpcClient(
 
     data class T3Endpoints(val httpBase: String, val wsUrl: String)
 
+    /** Immutable reconnect snapshot: validated against the live generation. */
+    private data class ConnectSession(
+        val endpoints: T3Endpoints,
+        val token: String,
+        val generation: Long,
+    )
+
     data class PairingResult(
         val accessToken: String,
         val tokenType: String,
@@ -70,12 +77,15 @@ class T3RpcClient(
         }
 
         /**
-         * Normalize a user-supplied T3 Connect / server URL into HTTP base and WS URL.
-         * Plain HTTP is rejected unless it is loopback or the user explicitly opted
-         * into LAN HTTP.
+         * Canonical HTTP base for a user-supplied T3 Connect / server URL.
+         *
+         * This is the single normalization used for what the companion stores,
+         * the GCM AAD that binds the token to an endpoint, and the endpoint the
+         * RPC client actually connects to. One implementation means a token can
+         * never be encrypted for a URL that differs from the one it is sent to.
          */
         @JvmStatic
-        fun normalizeEndpoints(rawUrl: String, allowInsecureLanHttp: Boolean = false): T3Endpoints {
+        fun canonicalServerBaseUrl(rawUrl: String): String {
             var trimmed = rawUrl.trim()
             require(trimmed.isNotEmpty()) { "请填写 T3 Connect 地址" }
             if (!Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(trimmed)) {
@@ -89,43 +99,41 @@ class T3RpcClient(
                 throw SecurityException("仅支持 http(s)/ws(s) 协议，拒绝 $scheme")
             }
 
-            // Validate credentials/query/fragment on the RAW input before we strip
-            // the trailing `/ws?...` suffix. Otherwise a URL like
-            // `https://host/ws?x=1` would hide its query from the checks below.
-            val rawUri = try {
-                URI(trimmed)
-            } catch (error: Exception) {
-                throw IllegalArgumentException("T3 地址格式无效: ${error.message}")
+            // Reject query/fragment/user-info on the RAW string, never on a
+            // parsed URI: `https://host?`, `https://host#` and `https://@host`
+            // all parse with empty components and would otherwise slip through.
+            if (trimmed.contains("?") || trimmed.contains("#")) {
+                throw SecurityException("T3 地址不得包含查询参数或片段")
             }
-            if (!rawUri.userInfo.isNullOrEmpty()) {
+            val authorityStart = trimmed.indexOf("://") + 3
+            val authorityEnd = trimmed.indexOfAny(charArrayOf('/', '?', '#'), authorityStart)
+                .let { if (it < 0) trimmed.length else it }
+            if (trimmed.substring(authorityStart, authorityEnd).contains("@")) {
                 throw SecurityException("T3 地址不得包含用户名/密码凭据")
             }
-            if (!rawUri.rawQuery.isNullOrEmpty()) {
-                throw SecurityException("T3 地址不得包含查询参数")
-            }
-            if (!rawUri.rawFragment.isNullOrEmpty()) {
-                throw SecurityException("T3 地址不得包含片段")
-            }
 
-            var httpBase = trimmed
+            val httpBase = trimmed
                 .replace(Regex("/+$"), "")
                 .replace(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
                 .replace(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
-                .replace(Regex("/ws(\\?.*)?$", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("/ws$", RegexOption.IGNORE_CASE), "")
 
             val uri = try {
                 URI(httpBase)
             } catch (error: Exception) {
                 throw IllegalArgumentException("T3 地址格式无效: ${error.message}")
             }
-            if (!uri.userInfo.isNullOrEmpty()) {
-                throw SecurityException("T3 地址不得包含用户名/密码凭据")
-            }
-            if (!uri.rawQuery.isNullOrEmpty()) {
-                throw SecurityException("T3 地址不得包含查询参数")
-            }
-            if (!uri.rawFragment.isNullOrEmpty()) {
-                throw SecurityException("T3 地址不得包含片段")
+            uri.host ?: throw IllegalArgumentException("T3 地址缺少主机名")
+            return httpBase
+        }
+
+        @JvmStatic
+        fun normalizeEndpoints(rawUrl: String, allowInsecureLanHttp: Boolean = false): T3Endpoints {
+            val httpBase = canonicalServerBaseUrl(rawUrl)
+            val uri = try {
+                URI(httpBase)
+            } catch (error: Exception) {
+                throw IllegalArgumentException("T3 地址格式无效: ${error.message}")
             }
             val host = uri.host?.lowercase()
                 ?: throw IllegalArgumentException("T3 地址缺少主机名")
@@ -296,7 +304,10 @@ class T3RpcClient(
     private var nextRpcId = 1L
     private var shellSubId: String? = null
     private var snapshotSeen = false
-    private var syncedAt = 0L
+    // Wall-clock time of the last *real* T3 server frame. Never advanced by a
+    // local push or a watch sync: the band's staleness hint must reflect
+    // upstream freshness, not our own optimism.
+    private var lastServerSyncedAtMs = 0L
 
     // Monotonic generation: late callbacks from a replaced transport are ignored.
     private var connectionGeneration = 0L
@@ -313,6 +324,21 @@ class T3RpcClient(
 
     override fun isOnlineSynced(): Boolean =
         synchronized(lock) { state == T3ConnectionState.ONLINE_SYNCED }
+
+    override fun lastServerSyncedAt(): Long = synchronized(lock) { lastServerSyncedAtMs }
+
+    /**
+     * Confirm upstream liveness when the last server frame is older than
+     * [maxAgeMs]. A watch `sync` calls this so the returned `syncedAt` reflects
+     * the server, not merely the fact that we are still connected.
+     */
+    override fun pingServerIfStale(maxAgeMs: Long) {
+        synchronized(lock) {
+            if (state != T3ConnectionState.ONLINE_SYNCED) return
+            if (now() - lastServerSyncedAtMs < maxAgeMs) return
+            sendText(JSONObject().put("_tag", "Ping").toString())
+        }
+    }
 
     override fun addChangeListener(listener: () -> Unit) {
         changeListeners.addIfAbsent(listener)
@@ -355,13 +381,18 @@ class T3RpcClient(
             closeTransport()
             failPendingDispatchesLocked(DecisionOutcome.FAILED)
             resetProtocolState(clearThreads = true)
-            return openTransport(endpoints)
+            return openTransport(endpoints, bearer)
         }
     }
 
-    private fun openTransport(endpoints: T3Endpoints): Boolean {
+    private fun openTransport(
+        endpoints: T3Endpoints,
+        token: String,
+        expectedGeneration: Long? = null,
+    ): Boolean {
         var gen = 0L
         synchronized(lock) {
+            if (expectedGeneration != null && expectedGeneration != connectionGeneration) return false
             gen = ++connectionGeneration
             state = T3ConnectionState.CONNECTING
             lastError = ""
@@ -369,30 +400,33 @@ class T3RpcClient(
         return try {
             val opened = transportFactory.open(
                 endpoints.wsUrl,
-                mapOf("Authorization" to "Bearer $accessToken"),
+                mapOf("Authorization" to "Bearer $token"),
                 object : RpcTransportListener {
                     override fun onOpen() {
-                        if (!isCurrentGeneration(gen)) return
+                        // The generation check and every state change share one
+                        // critical section so an old socket can never mutate or
+                        // close the current one.
                         synchronized(lock) {
+                            if (gen != connectionGeneration) return
                             state = T3ConnectionState.HANDSHAKING
-                            onLog?.invoke("已连接 T3 服务端 (${endpoints.wsUrl})")
+                            onLog?.invoke("\u5df2\u8fde\u63a5 T3 \u670d\u52a1\u7aef (${endpoints.wsUrl})")
                             startShellSubscription()
                         }
                     }
 
                     override fun onText(text: String) {
-                        if (!isCurrentGeneration(gen)) return
-                        handleText(text)
+                        synchronized(lock) {
+                            if (gen != connectionGeneration) return
+                            handleTextLocked(text)
+                        }
                     }
 
                     override fun onClosed(code: Int, reason: String) {
-                        if (!isCurrentGeneration(gen)) return
-                        handleConnectionFailure(reason.ifBlank { "连接关闭 ($code)" })
+                        handleGenerationFailure(gen, reason.ifBlank { "\u8fde\u63a5\u5173\u95ed ($code)" })
                     }
 
                     override fun onFailure(error: Throwable) {
-                        if (!isCurrentGeneration(gen)) return
-                        handleConnectionFailure(error.message ?: "WebSocket 连接失败")
+                        handleGenerationFailure(gen, error.message ?: "WebSocket \u8fde\u63a5\u5931\u8d25")
                     }
                 },
             )
@@ -405,13 +439,34 @@ class T3RpcClient(
             }
             true
         } catch (error: Exception) {
-            if (isCurrentGeneration(gen)) handleConnectionFailure(error.message ?: "连接失败")
+            handleGenerationFailure(gen, error.message ?: "\u8fde\u63a5\u5931\u8d25")
             false
         }
     }
 
-    private fun isCurrentGeneration(gen: Long): Boolean =
-        synchronized(lock) { gen == connectionGeneration }
+    /**
+     * Failure path for one specific socket generation: the generation check,
+     * every state mutation and closing the stale transport all happen under
+     * the same lock, so a late callback can never tear down a newer socket.
+     */
+    private fun handleGenerationFailure(gen: Long, message: String) {
+        var shouldReconnect = false
+        synchronized(lock) {
+            if (gen != connectionGeneration) return
+            closeTransport()
+            failPendingDispatchesLocked(DecisionOutcome.FAILED)
+            pendingRpcMeta.clear()
+            inFlightProjection.clear()
+            resetProtocolState(clearThreads = true)
+            lastError = message
+            onLog?.invoke("T3 \u8fde\u63a5\u5931\u8d25: $message")
+            state = if (manualDisconnect) T3ConnectionState.DISCONNECTED else T3ConnectionState.RECONNECTING
+            shouldReconnect = !manualDisconnect && reconnectEnabled &&
+                serverUrl.isNotBlank() && accessToken.isNotBlank()
+        }
+        emitApprovals()
+        if (shouldReconnect) scheduleReconnect()
+    }
 
     fun disconnect() {
         synchronized(lock) {
@@ -457,13 +512,17 @@ class T3RpcClient(
     private fun handleFrame(frame: JSONObject) {
         when (frame.optString("_tag")) {
             "Ping" -> {
-                syncedAt = now()
+                lastServerSyncedAtMs = now()
                 sendText("{\"_tag\":\"Pong\"}")
+            }
+            "Pong" -> {
+                lastServerSyncedAtMs = now()
+                emitApprovals()
             }
             "Defect" -> {
                 val message = frame.optJSONObject("defect")?.optString("message")
                     ?.takeIf { it.isNotBlank() } ?: "T3 RPC 协议错误"
-                handleConnectionFailure(message)
+                handleGenerationFailure(connectionGeneration, message)
             }
             "Chunk" -> handleChunk(frame)
             "Exit" -> handleExit(frame)
@@ -514,14 +573,14 @@ class T3RpcClient(
                     threadsArray.optJSONObject(index)?.let { upsertThread(it) }
                 }
                 snapshotSeen = true
-                syncedAt = now()
+                lastServerSyncedAtMs = now()
                 state = T3ConnectionState.ONLINE_SYNCED
                 return true
             }
             "thread.updated" -> {
                 val thread = item.optJSONObject("thread") ?: return false
                 upsertThread(thread)
-                syncedAt = now()
+                lastServerSyncedAtMs = now()
                 return true
             }
             "thread.removed" -> {
@@ -605,7 +664,7 @@ class T3RpcClient(
         when (meta) {
             RpcMeta.SubscribeShell -> {
                 shellSubId = null
-                handleConnectionFailure(extractExitError(exit) ?: "T3 待批阅订阅已结束")
+                handleGenerationFailure(connectionGeneration, extractExitError(exit) ?: "T3 待批阅订阅已结束")
             }
             is RpcMeta.Projection -> {
                 val key = approvalKey(meta.threadId, meta.requestId)
@@ -619,7 +678,7 @@ class T3RpcClient(
                     if (detail != null) {
                         details[key] = detail
                         projectionAttempts.remove(projectionKey(meta.threadId, meta.requestId))
-                        syncedAt = now()
+                        lastServerSyncedAtMs = now()
                         emitApprovals()
                     }
                 } else {
@@ -678,33 +737,57 @@ class T3RpcClient(
             }
         }
 
+        // Every list is scanned: the same (threadId, requestId) can appear in
+        // more than one place, and `userOnly` must be the strict OR of all
+        // copies. Returning on the first hit could miss a `userOnly: true` in
+        // `runtimeRequests` and wrongly let the band approve it.
+        var found: ApprovalDetail? = null
         for ((name, list) in candidateLists) {
             for (index in 0 until list.length()) {
                 val entry = list.optJSONObject(index) ?: continue
                 val item = entry.optJSONObject("item") ?: entry
                 if (item.optString("requestId") != requestId) continue
                 if (name != "runtimeRequests" && item.optString("type") != "approval_request") continue
-                return ApprovalDetail(
-                    requestKind = item.optString("requestKind", "permission"),
-                    prompt = item.optString("prompt").ifEmpty { item.optString("description") },
-                    reason = item.optString("reason"),
-                    userOnly = item.optBoolean("userOnly", false),
-                )
+                val userOnly = item.optBoolean("userOnly", false)
+                val current = found
+                found = if (current == null) {
+                    ApprovalDetail(
+                        requestKind = item.optString("requestKind", "permission"),
+                        prompt = item.optString("prompt").ifEmpty { item.optString("description") },
+                        reason = item.optString("reason"),
+                        userOnly = userOnly,
+                    )
+                } else {
+                    // Merge instead of early-returning: a sparse
+                    // `runtimeRequests` copy must not shadow the richer
+                    // prompt/reason from the turn items.
+                    current.copy(
+                        userOnly = current.userOnly || userOnly,
+                        prompt = current.prompt.ifEmpty {
+                            item.optString("prompt").ifEmpty { item.optString("description") }
+                        },
+                        reason = current.reason.ifEmpty { item.optString("reason") },
+                    )
+                }
             }
         }
-        return null
+        return found
     }
 
     override fun pendingApprovals(): List<PendingApproval> = synchronized(lock) {
+        pendingApprovalsLocked()
+    }
+
+    private fun pendingApprovalsLocked(): List<PendingApproval> {
         val result = mutableListOf<PendingApproval>()
         for (thread in threads.values) {
             val pending = thread.pending ?: continue
             if (pending.id.isEmpty()) continue
             val detail = details[approvalKey(thread.threadId, pending.id)]
             val fallbackPrompt = if (pending.kind == "user_input") {
-                "Agent 正在等待输入，请查看手机 T3"
+                "Agent \u6b63\u5728\u7b49\u5f85\u8f93\u5165\uff0c\u8bf7\u67e5\u770b\u624b\u673a T3"
             } else {
-                "等待批阅 (${pending.kind.ifEmpty { "permission" }})"
+                "\u7b49\u5f85\u6279\u9605 (${pending.kind.ifEmpty { "permission" }})"
             }
             result.add(
                 PendingApproval(
@@ -721,7 +804,7 @@ class T3RpcClient(
                 ),
             )
         }
-        result.sortedBy { it.createdAtMs }
+        return result.sortedBy { it.createdAtMs }
     }
 
     override fun respond(
@@ -732,7 +815,6 @@ class T3RpcClient(
         rev: String,
         onOutcome: (DecisionOutcome) -> Unit,
     ) {
-        val requestKey = approvalKey(threadId, requestId)
         // Exactly-once delivery: a failed send can race the connection-failure
         // path, so both routes funnel through this guard.
         val delivered = AtomicBoolean(false)
@@ -741,60 +823,121 @@ class T3RpcClient(
         }
         var immediate: DecisionOutcome? = null
         synchronized(lock) {
+            immediate = respondLocked(requestId, threadId, decision, opId, rev, deliver)
+        }
+        immediate?.let { deliver(it) }
+    }
+
+    override fun respondIfRevMatches(
+        threadId: String,
+        requestId: String,
+        expectedRev: String,
+        decision: String,
+        opId: String,
+        evaluate: (PendingApproval) -> RevGuardEvaluation,
+        onOutcome: (DecisionOutcome) -> Unit,
+    ): RevGuardResult {
+        val delivered = AtomicBoolean(false)
+        val deliver: (DecisionOutcome) -> Unit = { outcome ->
+            if (delivered.compareAndSet(false, true)) onOutcome(outcome)
+        }
+        var result: RevGuardResult = RevGuardResult.Failed
+        var immediate: DecisionOutcome? = null
+        // One critical section: read the freshest pending approval, run the
+        // caller's revision/permission gate, register in-flight and send. A
+        // concurrent snapshot can never land between the rev check and send.
+        synchronized(lock) {
             if (state != T3ConnectionState.ONLINE_SYNCED) {
-                immediate = DecisionOutcome.FAILED
-            } else if (decision !in ProtocolV2.VALID_WATCH_DECISIONS) {
-                immediate = DecisionOutcome.REJECTED
-            } else if (requestId.isBlank() || threadId.isBlank() || opId.isBlank()) {
-                immediate = DecisionOutcome.FAILED
+                result = RevGuardResult.Failed
             } else {
-                cleanupTtlLocked()
-                val key = commandKey(opId, threadId, requestId, rev, decision)
-                val existing = appliedCommands[key]
-                if (existing != null && now() - existing.sentAt < COMMAND_TTL_MS) {
-                    // Only a real APPLIED result is cached and replayed.
-                    immediate = DecisionOutcome.APPLIED
-                } else if (inFlightRequests.containsKey(requestKey)) {
-                    immediate = DecisionOutcome.FAILED
+                val target = pendingApprovalsLocked().firstOrNull {
+                    it.threadId == threadId && it.requestId == requestId
+                }
+                if (target == null) {
+                    result = RevGuardResult.NotFound
                 } else {
-                    inFlightRequests[requestKey] = now()
-                    val commandId = "band-${ProtocolV2.fnv1a64Hex(key)}"
-                    val id = nextId()
-                    pendingRpcMeta[id] = RpcMeta.Dispatch(key, requestId, threadId, decision, opId)
-                    dispatchCallbacks[id] = DispatchCallback(
-                        key = key,
-                        requestKey = requestKey,
-                        commandId = commandId,
-                        threadId = threadId,
-                        requestId = requestId,
-                        decision = decision,
-                        opId = opId,
-                        callback = deliver,
-                    )
-                    val payload = JSONObject()
-                        .put("type", "runtime-request.respond")
-                        .put("commandId", commandId)
-                        .put("threadId", threadId)
-                        .put("requestId", requestId)
-                        .put("decision", decision)
-                    val sent = sendText(buildRequest(id, "orchestration.dispatchCommand", payload))
-                    if (!sent) {
-                        pendingRpcMeta.remove(id)
-                        dispatchCallbacks.remove(id)
-                        inFlightRequests.remove(requestKey)
-                        immediate = DecisionOutcome.FAILED
-                    } else {
-                        dispatchTimeouts[id] = scope.launch {
-                            delay(COMMAND_TTL_MS)
-                            completeDispatch(id, DecisionOutcome.EXPIRED, "审批提交超时")
+                    val evaluation = evaluate(target)
+                    val reject = evaluation.rejectMessage
+                    when {
+                        evaluation.rev != expectedRev -> result = RevGuardResult.RevMismatch
+                        reject != null -> result = RevGuardResult.Rejected(reject)
+                        else -> {
+                            immediate = respondLocked(
+                                requestId,
+                                threadId,
+                                decision,
+                                opId,
+                                expectedRev,
+                                deliver,
+                            )
+                            result = if (immediate == DecisionOutcome.FAILED) {
+                                RevGuardResult.Failed
+                            } else {
+                                RevGuardResult.Dispatched
+                            }
                         }
                     }
                 }
             }
         }
         immediate?.let { deliver(it) }
+        return result
     }
 
+    /** Core dispatch; the caller must hold [lock]. Returns an immediate outcome, if any. */
+    private fun respondLocked(
+        requestId: String,
+        threadId: String,
+        decision: String,
+        opId: String,
+        rev: String,
+        deliver: (DecisionOutcome) -> Unit,
+    ): DecisionOutcome? {
+        val requestKey = approvalKey(threadId, requestId)
+        if (state != T3ConnectionState.ONLINE_SYNCED) return DecisionOutcome.FAILED
+        if (decision !in ProtocolV2.VALID_WATCH_DECISIONS) return DecisionOutcome.REJECTED
+        if (requestId.isBlank() || threadId.isBlank() || opId.isBlank()) return DecisionOutcome.FAILED
+        cleanupTtlLocked()
+        val key = commandKey(opId, threadId, requestId, rev, decision)
+        val existing = appliedCommands[key]
+        if (existing != null && now() - existing.sentAt < COMMAND_TTL_MS) {
+            // Only a real APPLIED result is cached and replayed.
+            return DecisionOutcome.APPLIED
+        }
+        if (inFlightRequests.containsKey(requestKey)) return DecisionOutcome.FAILED
+        inFlightRequests[requestKey] = now()
+        val commandId = "band-${ProtocolV2.fnv1a64Hex(key)}"
+        val id = nextId()
+        pendingRpcMeta[id] = RpcMeta.Dispatch(key, requestId, threadId, decision, opId)
+        dispatchCallbacks[id] = DispatchCallback(
+            key = key,
+            requestKey = requestKey,
+            commandId = commandId,
+            threadId = threadId,
+            requestId = requestId,
+            decision = decision,
+            opId = opId,
+            callback = deliver,
+        )
+        val payload = JSONObject()
+            .put("type", "runtime-request.respond")
+            .put("commandId", commandId)
+            .put("threadId", threadId)
+            .put("requestId", requestId)
+            .put("decision", decision)
+        val sent = sendText(buildRequest(id, "orchestration.dispatchCommand", payload))
+        if (!sent) {
+            pendingRpcMeta.remove(id)
+            dispatchCallbacks.remove(id)
+            inFlightRequests.remove(requestKey)
+            return DecisionOutcome.FAILED
+        }
+        dispatchTimeouts[id] = scope.launch {
+            delay(COMMAND_TTL_MS)
+            completeDispatch(id, DecisionOutcome.EXPIRED, "\u5ba1\u6279\u63d0\u4ea4\u8d85\u65f6")
+        }
+        return null
+    }
     private fun cleanupTtlLocked() {
         val cutoff = now() - COMMAND_TTL_MS
         appliedCommands.entries.removeIf { it.value.sentAt < cutoff }
@@ -811,7 +954,7 @@ class T3RpcClient(
 
     private fun resetProtocolState(clearThreads: Boolean) {
         snapshotSeen = false
-        syncedAt = 0L
+        lastServerSyncedAtMs = 0L
         shellSubId = null
         pendingRpcMeta.clear()
         inFlightProjection.clear()
@@ -839,30 +982,15 @@ class T3RpcClient(
     private fun nextId(): String = (nextRpcId++).toString()
 
     private fun sendText(text: String): Boolean {
-        val current = transport
-        if (current == null) return false
+        // Snapshot the socket and its generation together: a late send failure
+        // must fail *that* generation, never a socket that replaced it.
+        val (current, gen) = synchronized(lock) { transport to connectionGeneration }
+        val socket = current ?: return false
         return try {
-            current.send(text)
+            socket.send(text)
         } catch (error: Exception) {
-            handleConnectionFailure("WS 发送失败: ${error.message}")
+            handleGenerationFailure(gen, "WS 发送失败: ${error.message}")
             false
-        }
-    }
-
-    private fun handleConnectionFailure(message: String) {
-        synchronized(lock) {
-            closeTransport()
-            failPendingDispatchesLocked(DecisionOutcome.FAILED)
-            pendingRpcMeta.clear()
-            inFlightProjection.clear()
-            resetProtocolState(clearThreads = true)
-            lastError = message
-            onLog?.invoke("T3 连接失败: $message")
-            state = if (manualDisconnect) T3ConnectionState.DISCONNECTED else T3ConnectionState.RECONNECTING
-        }
-        emitApprovals()
-        if (!manualDisconnect && reconnectEnabled && serverUrl.isNotBlank() && accessToken.isNotBlank()) {
-            scheduleReconnect()
         }
     }
 
@@ -877,25 +1005,31 @@ class T3RpcClient(
                 if (!shouldContinue) break
                 delay(reconnectDelayMs(attempt))
                 attempt += 1
-                val endpoints: T3Endpoints? = synchronized(lock) {
-                    if (manualDisconnect) {
+                // Snapshot (endpoint, token, generation) atomically; the
+                // generation is re-validated inside openTransport before the
+                // snapshot is used to build a socket.
+                val session: ConnectSession? = synchronized(lock) {
+                    if (manualDisconnect || serverUrl.isBlank() || accessToken.isBlank()) {
                         null
                     } else {
                         try {
-                            normalizeEndpoints(serverUrl, allowInsecureLanHttp)
+                            ConnectSession(
+                                endpoints = normalizeEndpoints(serverUrl, allowInsecureLanHttp),
+                                token = accessToken,
+                                generation = connectionGeneration,
+                            )
                         } catch (error: Exception) {
-                            lastError = error.message ?: "重连地址校验失败"
+                            lastError = error.message ?: "\u91cd\u8fde\u5730\u5740\u6821\u9a8c\u5931\u8d25"
                             null
                         }
                     }
                 }
-                if (endpoints == null) break
-                onLog?.invoke("尝试自动重连 T3…")
-                if (openTransport(endpoints)) break
+                if (session == null) break
+                onLog?.invoke("\u5c1d\u8bd5\u81ea\u52a8\u91cd\u8fde T3\u2026")
+                if (openTransport(session.endpoints, session.token, session.generation)) break
             }
         }
     }
-
     private fun closeTransport() {
         val current = transport
         transport = null

@@ -38,7 +38,7 @@ jobs:
         run: npm test
 
   test-android:
-    name: Kotlin JVM unit tests (126 safety + 40 protocol vectors)
+    name: Kotlin JVM unit tests (132 safety + 40 protocol vectors)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,9 +96,10 @@ jobs:
           echo "$XIAOMI_SDK_SHA256  $sdk" | sha256sum --check --strict
       - name: Install watch-app dependencies
         run: npm --prefix watch-app ci --no-audit --no-fund
-      - name: Resolve signing material (persistent or ephemeral)
-        # Signing secrets are scoped to this step only, so `npm ci` and every
-        # other build step never see them in the environment.
+      - name: Build signed watch RPK and companion APK
+        # Signing secrets are scoped to this step only. The private key and the
+        # PKCS#12 bundle are removed by the EXIT trap before the step returns,
+        # so verification and upload never run with a password in scope.
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
@@ -106,7 +107,15 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p watch-app/sign/release
+          mkdir -p watch-app/sign/release "$RUNNER_TEMP/v2-companion"
+          p12="$RUNNER_TEMP/companion.p12"
+          raw_key="$RUNNER_TEMP/private-raw.pem"
+          raw_cert="$RUNNER_TEMP/cert-raw.pem"
+          cleanup() {
+            rm -f "$p12" "$raw_key" "$raw_cert"
+            rm -f watch-app/sign/release/private.pem watch-app/sign/release/certificate.pem
+          }
+          trap cleanup EXIT
           have_keystore=0; have_password=0; have_alias=0
           [ -n "${SIGNING_KEYSTORE_B64:-}" ] && have_keystore=1
           [ -n "${SIGNING_PASSWORD:-}" ] && have_password=1
@@ -118,16 +127,16 @@ jobs:
           fi
           if [ -n "${SIGNING_KEYSTORE_B64:-}" ] && [ -n "${SIGNING_PASSWORD:-}" ] && [ -n "${SIGNING_ALIAS:-}" ]; then
             mode='release-persistent'
-            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/companion.p12"
-            chmod 600 "$RUNNER_TEMP/companion.p12"
-            openssl pkcs12 -in "$RUNNER_TEMP/companion.p12" -nocerts -nodes \
-              -passin env:SIGNING_PASSWORD -out "$RUNNER_TEMP/private-raw.pem"
-            openssl pkcs12 -in "$RUNNER_TEMP/companion.p12" -nokeys -clcerts \
-              -passin env:SIGNING_PASSWORD -out "$RUNNER_TEMP/cert-raw.pem"
+            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$p12"
+            chmod 600 "$p12"
+            openssl pkcs12 -in "$p12" -nocerts -nodes \
+              -passin env:SIGNING_PASSWORD -out "$raw_key"
+            openssl pkcs12 -in "$p12" -nokeys -clcerts \
+              -passin env:SIGNING_PASSWORD -out "$raw_cert"
             awk '/-----BEGIN (RSA )?PRIVATE KEY-----/{f=1} f{print} /-----END (RSA )?PRIVATE KEY-----/{exit}' \
-              "$RUNNER_TEMP/private-raw.pem" > watch-app/sign/release/private.pem
+              "$raw_key" > watch-app/sign/release/private.pem
             awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{exit}' \
-              "$RUNNER_TEMP/cert-raw.pem" > watch-app/sign/release/certificate.pem
+              "$raw_cert" > watch-app/sign/release/certificate.pem
             if [ ! -s watch-app/sign/release/private.pem ] || [ ! -s watch-app/sign/release/certificate.pem ]; then
               echo 'Failed to extract a private key and certificate from SIGNING_KEYSTORE_B64' >&2
               exit 1
@@ -145,21 +154,18 @@ jobs:
             openssl pkcs12 -export \
               -inkey watch-app/sign/release/private.pem \
               -in watch-app/sign/release/certificate.pem \
-              -out "$RUNNER_TEMP/companion.p12" \
+              -out "$p12" \
               -name "$SIGNING_ALIAS" -passout env:SIGNING_PASSWORD
           fi
-          {
-            echo "SIGNING_MODE=$mode"
-            echo "SIGNING_PASSWORD=$SIGNING_PASSWORD"
-            echo "SIGNING_ALIAS=$SIGNING_ALIAS"
-            echo "COMPANION_KEYSTORE=$RUNNER_TEMP/companion.p12"
-            echo "COMPANION_SIGNING_PASSWORD=$SIGNING_PASSWORD"
-            echo "COMPANION_KEY_ALIAS=$SIGNING_ALIAS"
-          } >> "$GITHUB_ENV"
-      - name: Build signed watch RPK
-        run: npm --prefix watch-app run release
-      - name: Build signed companion APK
-        run: gradle --no-daemon -p android-companion assembleRelease
+          export COMPANION_KEYSTORE="$p12"
+          export COMPANION_SIGNING_PASSWORD="$SIGNING_PASSWORD"
+          export COMPANION_KEY_ALIAS="$SIGNING_ALIAS"
+          npm --prefix watch-app run release
+          gradle --no-daemon -p android-companion assembleRelease
+          # Public certificate digest only; the verify step never needs a key.
+          openssl x509 -in watch-app/sign/release/certificate.pem -outform DER |
+            sha256sum | cut -d ' ' -f 1 > "$RUNNER_TEMP/v2-companion/generated-cert.txt"
+          echo "SIGNING_MODE=$mode" >> "$GITHUB_ENV"
       - name: Assert APK and RPK share the exact same certificate
         run: |
           set -euo pipefail
@@ -181,8 +187,8 @@ jobs:
           }
           apk_cert="$(printf '%s\n' "$apk_certs" | sed '/^$/d' | head -n 1)"
           rpk_cert="$(node scripts/rpk-signer-sha256.mjs "$rpk")"
-          generated_cert="$(openssl x509 -in watch-app/sign/release/certificate.pem -outform DER |
-            sha256sum | cut -d ' ' -f 1)"
+          # Produced inside the signing step; no key material is needed here.
+          generated_cert="$(cat "$RUNNER_TEMP/v2-companion/generated-cert.txt")"
           rpk_cert="$(printf '%s' "$rpk_cert" | tr 'A-F' 'a-f')"
           generated_cert="$(printf '%s' "$generated_cert" | tr 'A-F' 'a-f')"
           for cert in "$apk_cert" "$rpk_cert" "$generated_cert"; do

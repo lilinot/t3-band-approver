@@ -94,8 +94,14 @@ object SafetyPolicy {
         CodeRule(Regex("\\bStart-Process\\b", RegexOption.IGNORE_CASE), "privilege_escalation"),
     )
 
+    // Any ordinary file whose *suffix* is sensitive must block, regardless of
+    // the letters that precede the dot (`git diff sample.key` must not slip
+    // through a `\b`-style boundary). Credential words keep a word-ish boundary
+    // so `app-credentials.json` matches while `tokenizer` does not.
     private val SENSITIVE_PATH_RE = Regex(
-        "(?:^|[^a-z0-9])(?:\\.env(?:\\.[\\w.-]+)?|\\.npmrc|\\.pypirc|\\.netrc|id_rsa|id_ed25519|\\.pem|\\.key|\\.p12|\\.jks|credentials|secrets?|tokens?|passwords?|cookies?)(?=\\z|[^a-z0-9])",
+        "(?:^|[^\\w.-])[^$WS\"'`]*\\.(?:env|npmrc|pypirc|netrc|pem|key|p12|pfx|jks|keystore)(?:\\.[^$WS\"'`]*)?(?=\\z|[^\\w.-])" +
+            "|(?:^|[^\\w.-])(?:id_rsa|id_ed25519)(?=\\z|[^a-z0-9])" +
+            "|(?:^|[^a-z0-9])(?:credentials|secrets?|tokens?|passwords?|cookies?)(?=\\z|[^a-z0-9])",
         RegexOption.IGNORE_CASE,
     )
 
@@ -416,6 +422,9 @@ object SafetyPolicy {
             return "unsafe_character"
         }
         if (SHELL_SPECIAL_RE.containsMatchIn(rawPrompt)) return "unsafe_character"
+        // A backslash escape means the policy tokenizer and the real shell can
+        // disagree about where a token ends, so fail closed instead of guessing.
+        if (rawPrompt.contains('\\')) return "unsafe_character"
         val program = args.firstOrNull() ?: ""
         if (program.contains('/') || program.contains('\\')) return "path_command"
         return null

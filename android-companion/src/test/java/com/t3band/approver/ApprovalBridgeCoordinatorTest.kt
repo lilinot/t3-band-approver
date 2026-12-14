@@ -44,6 +44,15 @@ class ApprovalBridgeCoordinatorTest {
 
         override fun pendingApprovals(): List<PendingApproval> = pending.toList()
 
+        var serverSyncedAt = 0L
+        var lastPingMaxAge: Long? = null
+
+        override fun lastServerSyncedAt(): Long = serverSyncedAt
+
+        override fun pingServerIfStale(maxAgeMs: Long) {
+            lastPingMaxAge = maxAgeMs
+        }
+
         override fun respond(
             requestId: String,
             threadId: String,
@@ -421,26 +430,66 @@ class ApprovalBridgeCoordinatorTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun syncedAtKeepsRefreshingWhileOnline() {
+    fun syncedAtReflectsOnlyRealServerFrames() {
         val source = FakeSource()
         val transport = FakeTransport()
         val clock = longArrayOf(1_000_000L)
         val coordinator = ApprovalBridgeCoordinator(source, transport) { clock[0] }
         source.online = true
+        source.serverSyncedAt = 1_000_000L
 
-        val first = coordinator.buildStatePacket(1).getLong("syncedAt")
-        assertEquals(1_000_000L, first)
+        assertEquals(1_000_000L, coordinator.buildStatePacket(1).getLong("syncedAt"))
 
-        // More than a minute later the link is still fresh, not frozen at the
-        // first snapshot (which would lock the band out of approving).
+        // Rebuilding locally must not mint freshness while the upstream is
+        // quiet, otherwise an outage is hidden behind our own liveness.
         clock[0] += 61_000L
-        val second = coordinator.buildStatePacket(1).getLong("syncedAt")
-        assertEquals(1_061_000L, second)
+        assertEquals(1_000_000L, coordinator.buildStatePacket(1).getLong("syncedAt"))
 
-        clock[0] += 5_000L
-        coordinator.onPendingChanged()
-        val third = coordinator.buildStatePacket(1).getLong("syncedAt")
-        assertEquals(1_066_000L, third)
+        // Only a real T3 frame advances it.
+        source.serverSyncedAt = 1_061_000L
+        assertEquals(1_061_000L, coordinator.buildStatePacket(1).getLong("syncedAt"))
+    }
+
+    @Test
+    fun watchSyncProbesTheServerInsteadOfMintingFreshness() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val clock = longArrayOf(1_000_000L)
+        val coordinator = ApprovalBridgeCoordinator(source, transport) { clock[0] }
+        coordinator.bindNode("node-1", "Band")
+        source.online = true
+        source.serverSyncedAt = 1_000_000L
+
+        clock[0] = 1_020_000L
+        coordinator.onWatchMessage("node-1", syncMessage())
+
+        // The band's sync asks T3 to prove it is alive, but the packet still
+        // reports the last real server-confirmed time.
+        assertEquals(10_000L, source.lastPingMaxAge)
+        assertEquals(1_000_000L, transport.lastJson().getLong("syncedAt"))
+    }
+
+    @Test
+    fun duplicateSubmissionWithNewOpIdResolvesBothAcks() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val coordinator = ApprovalBridgeCoordinator(source, transport)
+        coordinator.bindNode("node-1", "Band")
+        val target = pending()
+        source.pending.add(target)
+        val rev = ProtocolV2.computeItemRevision(coordinator.approvalItem(target))
+
+        coordinator.onWatchMessage("node-1", decideRaw(target, "accept", "op-first", rev))
+        coordinator.onWatchMessage("node-1", decideRaw(target, "accept", "op-second", rev))
+        assertEquals(1, source.responses.size)
+
+        source.emitOutcome(DecisionOutcome.APPLIED)
+        val acks = transport.sent
+            .map { JSONObject(String(it.second, Charsets.UTF_8)) }
+            .filter { it.optString("t") == "ack" }
+            .associateBy { it.optString("opId") }
+        assertEquals("applied", acks["op-first"]?.optString("status"))
+        assertEquals("applied", acks["op-second"]?.optString("status"))
     }
 
     // ------------------------------------------------------------------
