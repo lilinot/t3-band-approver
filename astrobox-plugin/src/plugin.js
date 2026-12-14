@@ -204,12 +204,7 @@ function renderPluginUi(elementId) {
   }
 
   // 5. 安全与通知开关
-  add(
-    new Element(
-      "BUTTON",
-      `高危操作禁止手环直批：${bridge.config.blockHighRiskOnWatch ? "已开启（推荐）" : "已关闭"}`,
-    ).on("CLICK", "btn_toggle_safety"),
-  );
+  add(new Element("P", "高危操作禁止手环直批：始终开启（Fail-Closed 白名单）"));
   add(
     new Element(
       "BUTTON",
@@ -302,7 +297,11 @@ export const event = {
         if (serverUrl === bridge.config.serverUrl) break;
         pairingRequest++;
         stopConnection();
-        updateSavedConfig({ serverUrl });
+        accessTokenDraft = "";
+        pairingCodeDraft = "";
+        inputRevision++;
+        updateSavedConfig({ serverUrl, accessToken: "" });
+        bridge._log("服务地址已变更，已清除旧 Token，请重新配对");
         break;
       }
       case "input_pairing_code":
@@ -321,11 +320,7 @@ export const event = {
       case "btn_refresh_devices":
         refreshConnectedDevices();
         break;
-      case "btn_toggle_safety":
-        updateSavedConfig({
-          blockHighRiskOnWatch: !bridge.config.blockHighRiskOnWatch,
-        });
-        break;
+
       case "btn_toggle_notify":
         updateSavedConfig({
           enableFocusNotification: !bridge.config.enableFocusNotification,

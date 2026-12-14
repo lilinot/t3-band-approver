@@ -1,19 +1,69 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { T3ApprovalClient } from "../astrobox-plugin/src/t3-rpc.js";
+
+import {
+  T3ApprovalClient,
+  exchangePairingCode,
+  normalizeT3Endpoints,
+} from "../astrobox-plugin/src/t3-rpc.js";
 
 function startClient() {
   const frames = [];
   const failures = [];
   const decisions = [];
+  let snapshotsSeen = 0;
   const client = new T3ApprovalClient({
     sendFrame: (text) => frames.push(JSON.parse(text)),
     onProtocolFailure: (message) => failures.push(message),
     onDecisionResult: (result) => decisions.push(result),
+    onSnapshotSeen: () => {
+      snapshotsSeen += 1;
+    },
   });
   client.start();
-  return { client, frames, failures, decisions, subscription: frames[0].id };
+  return {
+    client,
+    frames,
+    failures,
+    decisions,
+    subscription: frames[0].id,
+    snapshots: () => snapshotsSeen,
+  };
 }
+
+test("t3-rpc: normalizeT3Endpoints & exchangePairingCode", async () => {
+  assert.deepEqual(normalizeT3Endpoints("abc.connect.t3.codes"), {
+    httpBase: "https://abc.connect.t3.codes",
+    wsUrl: "wss://abc.connect.t3.codes/ws?orchestrationProtocol=2",
+  });
+  assert.deepEqual(normalizeT3Endpoints("http://127.0.0.1:3773/ws"), {
+    httpBase: "http://127.0.0.1:3773",
+    wsUrl: "ws://127.0.0.1:3773/ws?orchestrationProtocol=2",
+  });
+
+  let capturedUrl = "";
+  let capturedBody = "";
+  const mockFetch = async (url, init) => {
+    capturedUrl = url;
+    capturedBody = init.body;
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          access_token: "t3_tok_123",
+          token_type: "Bearer",
+          scope: "orchestration:read orchestration:operate",
+        }),
+    };
+  };
+
+  const res = await exchangePairingCode("https://env1.connect.t3.codes/", "PAIR-999", mockFetch);
+  assert.equal(capturedUrl, "https://env1.connect.t3.codes/oauth/token");
+  assert.match(capturedBody, /subject_token=PAIR-999/);
+  assert.match(capturedBody, /orchestration%3Aoperate/);
+  assert.equal(res.accessToken, "t3_tok_123");
+});
 
 test("Effect RPC acknowledges each Shell chunk and responds to ping", () => {
   const { client, frames, subscription } = startClient();
@@ -34,16 +84,40 @@ test("Effect RPC acknowledges each Shell chunk and responds to ping", () => {
 test("Effect RPC surfaces shell exit, socket defect, and approval failure causes", () => {
   const { client, frames, failures, decisions, subscription } = startClient();
   const failure = (message) => ({ _tag: "Failure", cause: [{ _tag: "Fail", error: { message } }] });
-  client.respond({ threadId: "thread", requestId: "approval", decision: "decline" });
+  client.respond({ threadId: "thread", requestId: "approval", decision: "decline", opId: "op-9" });
   client.handleTextFrame(JSON.stringify({ _tag: "Exit", requestId: frames.at(-1).id, exit: failure("No pending request") }));
   client.handleTextFrame(JSON.stringify({ _tag: "Exit", requestId: subscription, exit: failure("Denied by environment") }));
   client.handleTextFrame(JSON.stringify({ _tag: "Defect", defect: { message: "Bad frame" } }));
-  assert.deepEqual(decisions, [{ requestId: "approval", ok: false, decision: "decline", message: "No pending request" }]);
+  assert.deepEqual(decisions, [{
+    requestId: "approval",
+    threadId: "thread",
+    opId: "op-9",
+    ok: false,
+    decision: "decline",
+    message: "No pending request",
+  }]);
   assert.deepEqual(failures, ["Denied by environment", "Bad frame"]);
 });
 
+test("respond sends only explicit decisions and carries opId through the result", () => {
+  const { client, frames } = startClient();
+  const commandId = client.respond({
+    threadId: "thread",
+    requestId: "approval",
+    decision: "accept",
+    opId: "op-1",
+  });
+  assert.match(commandId, /^band-/);
+  const request = frames.at(-1);
+  assert.equal(request.tag, "orchestration.dispatchCommand");
+  assert.equal(request.payload.type, "runtime-request.respond");
+  assert.equal(request.payload.decision, "accept");
+  assert.equal("acceptForSession" in request.payload, false);
+  assert.equal("acceptAlways" in request.payload, false);
+});
+
 test("Shell keeps approvals on project-only snapshots and discards stale projections", () => {
-  const { client, frames, subscription } = startClient();
+  const { client, frames, subscription, snapshots } = startClient();
   const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
   const chunk = (...values) => send({ _tag: "Chunk", requestId: subscription, values });
   const thread = (id) => ({ id: "thread", pendingRuntimeRequest: { id, kind: "command" } });
@@ -54,9 +128,11 @@ test("Shell keeps approvals on project-only snapshots and discards stale project
   } });
 
   chunk({ kind: "snapshot", snapshot: { threads: [thread("old")] } });
+  assert.equal(snapshots(), 1);
   const stale = projection();
   chunk({ kind: "snapshot", snapshot: { threads: [] }, resolvedRepositoryIdentityRoots: ["repo"] });
   assert.equal(client.getPendingApprovals()[0].requestId, "old");
+  assert.equal(snapshots(), 1);
   chunk({ kind: "thread.updated", location: "active", thread: thread("new") });
   const current = projection();
   assert.notEqual(current, stale);
@@ -66,4 +142,33 @@ test("Shell keeps approvals on project-only snapshots and discards stale project
   assert.equal(client.getPendingApprovals()[0].prompt, "new prompt");
   chunk({ kind: "snapshot", snapshot: { threads: [] } });
   assert.deepEqual(client.getPendingApprovals(), []);
+});
+
+test("a roots payload that still carries threads is a real snapshot", () => {
+  const { client, subscription, snapshots } = startClient();
+  client.handleTextFrame(JSON.stringify({
+    _tag: "Chunk",
+    requestId: subscription,
+    values: [{
+      kind: "snapshot",
+      snapshot: {
+        threads: [{ id: "thr_live", title: "Live", pendingRuntimeRequest: { id: "req_live", kind: "command" } }],
+      },
+      resolvedRepositoryIdentityRoots: ["repo"],
+    }],
+  }));
+  assert.equal(client.getPendingApprovals()[0].requestId, "req_live");
+  assert.equal(snapshots(), 1);
+
+  client.handleTextFrame(JSON.stringify({
+    _tag: "Chunk",
+    requestId: subscription,
+    values: [{
+      kind: "snapshot",
+      snapshot: { threads: [] },
+      resolvedRepositoryIdentityRoots: ["repo"],
+    }],
+  }));
+  assert.equal(client.getPendingApprovals()[0].requestId, "req_live");
+  assert.equal(snapshots(), 1);
 });

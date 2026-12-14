@@ -1,173 +1,35 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 
-import {
-  WATCH_APP_PACKAGE,
-  MAX_STATE_BYTES,
-  encodeDecisionAck,
-  encodeStateSync,
-  parseWatchMessage,
-  truncateText,
-} from "../shared/protocol.mjs";
-import { assessApprovalRisk } from "../shared/safety.mjs";
-import {
-  T3ApprovalClient,
-  exchangePairingCode,
-  normalizeT3Endpoints,
-} from "../astrobox-plugin/src/t3-rpc.js";
+import { computeItemRevision, WATCH_APP_PACKAGE } from "../shared/protocol.mjs";
 import { T3BandBridge } from "../astrobox-plugin/src/bridge.js";
 
-test("watch state caps encoded UTF-8 bytes while retaining the full pending count", () => {
-  const items = Array.from({ length: 8 }, (_, i) => ({
-    requestId: `request-${i}`,
-    threadId: `thread-${i}`,
-    threadTitle: "项目".repeat(16),
-    prompt: "核对".repeat(100),
-    reason: "原因".repeat(45),
-    riskNote: "风险".repeat(20),
-  }));
-  const payload = encodeStateSync({ connected: true, items });
-  const packet = JSON.parse(payload);
-  assert.ok(Buffer.byteLength(payload) <= MAX_STATE_BYTES);
-  assert.ok(packet.items.length > 0 && packet.items.length < items.length);
-  assert.equal(packet.total, items.length);
-  assert.equal(packet.items[0].id, "request-0");
-});
+const WS_ID = 42;
 
-test("protocol: truncateText & parseWatchMessage validation", () => {
-  assert.equal(truncateText("hello   world\nfrom   t3", 50), "hello world from t3");
-  assert.equal(truncateText("abcdefghij", 5), "abcd…");
-
-  assert.deepEqual(parseWatchMessage('{"v":1,"op":"sync"}'), { op: "sync" });
-  assert.deepEqual(
-    parseWatchMessage('{"v":1,"op":"decide","id":"req_1","tid":"thr_1","d":"accept"}'),
-    { op: "decide", requestId: "req_1", threadId: "thr_1", decision: "accept" },
-  );
-  // Reject invalid decision
-  assert.equal(
-    parseWatchMessage('{"v":1,"op":"decide","id":"req_1","tid":"thr_1","d":"hack"}'),
-    null,
-  );
-  assert.equal(parseWatchMessage("not-json"), null);
-
-  const syncJson = JSON.parse(
-    encodeStateSync({
-      connected: true,
-      envLabel: "Home PC",
-      items: [{ requestId: "r1", threadId: "t1", threadTitle: "Fix Bug", prompt: "npm test" }],
-    }),
-  );
-  assert.equal(syncJson.op, "state");
-  assert.equal(syncJson.ok, true);
-  assert.equal(syncJson.items.length, 1);
-  assert.equal(syncJson.items[0].id, "r1");
-
-  const ackJson = JSON.parse(
-    encodeDecisionAck({ requestId: "r1", ok: true, decision: "accept", message: "ok" }),
-  );
-  assert.equal(ackJson.op, "ack");
-  assert.equal(ackJson.ok, true);
-});
-
-test("safety: risk classification blocks destructive commands and userOnly cards", () => {
-  const rmRf = assessApprovalRisk({
-    requestKind: "command",
-    prompt: "rm -rf ./dist /tmp/build",
-  });
-  assert.equal(rmRf.risk, "high");
-  assert.equal(rmRf.blocked, true);
-
-  const forcePush = assessApprovalRisk({
-    requestKind: "command",
-    prompt: "git push --force origin main",
-  });
-  assert.equal(forcePush.risk, "high");
-  assert.equal(forcePush.blocked, true);
-
-  const secretCard = assessApprovalRisk(
-    {
-      requestKind: "permission",
-      prompt: "Provide sudo password",
-      userOnly: true,
-    },
-    { blockHighRiskOnWatch: false },
-  );
-  assert.equal(secretCard.blocked, true);
-
-  const safeTest = assessApprovalRisk({
-    requestKind: "command",
-    prompt: "npm test",
-  });
-  assert.equal(safeTest.risk, "medium");
-  assert.equal(safeTest.blocked, false);
-
-  const fileRead = assessApprovalRisk({
-    requestKind: "file-read",
-    prompt: "Read package.json",
-  });
-  assert.equal(fileRead.risk, "low");
-  assert.equal(fileRead.blocked, false);
-});
-
-test("t3-rpc: normalizeT3Endpoints & exchangePairingCode", async () => {
-  assert.deepEqual(normalizeT3Endpoints("abc.connect.t3.codes"), {
-    httpBase: "https://abc.connect.t3.codes",
-    wsUrl: "wss://abc.connect.t3.codes/ws?orchestrationProtocol=2",
-  });
-  assert.deepEqual(normalizeT3Endpoints("http://127.0.0.1:3773/ws"), {
-    httpBase: "http://127.0.0.1:3773",
-    wsUrl: "ws://127.0.0.1:3773/ws?orchestrationProtocol=2",
-  });
-
-  let capturedUrl = "";
-  let capturedBody = "";
-  const mockFetch = async (url, init) => {
-    capturedUrl = url;
-    capturedBody = init.body;
-    return {
-      ok: true,
-      status: 200,
-      text: async () =>
-        JSON.stringify({
-          access_token: "t3_tok_123",
-          token_type: "Bearer",
-          scope: "orchestration:read orchestration:operate",
-        }),
-    };
-  };
-
-  const res = await exchangePairingCode("https://env1.connect.t3.codes/", "PAIR-999", mockFetch);
-  assert.equal(capturedUrl, "https://env1.connect.t3.codes/oauth/token");
-  assert.match(capturedBody, /subject_token=PAIR-999/);
-  assert.match(capturedBody, /orchestration%3Aoperate/);
-  assert.equal(res.accessToken, "t3_tok_123");
-});
-
-test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist decision -> cleared", () => {
-  const sentWsFrames = [];
+function createBridge() {
+  const frames = [];
   const watchPackets = [];
   const notifications = [];
   const removedNotifications = [];
-  const registeredListeners = [];
-
+  const registered = [];
   const bridge = new T3BandBridge({
-    wsConnect(opts) {
-      assert.equal(opts.url, "wss://demo.connect.t3.codes/ws?orchestrationProtocol=2");
-      assert.equal(opts.headers[0].value, "Bearer tok_demo");
-      return { id: 42 };
+    wsConnect(options) {
+      assert.equal(options.url, "wss://demo.connect.t3.codes/ws?orchestrationProtocol=2");
+      assert.equal(options.headers[0].value, "Bearer tok_demo");
+      return { id: WS_ID };
     },
     wsSendText(_id, text) {
-      sentWsFrames.push(JSON.parse(text));
+      frames.push(JSON.parse(text));
     },
     wsClose() {},
     sendToWatch(addr, pkg, data) {
       watchPackets.push({ addr, pkg, data: JSON.parse(data) });
     },
     registerWatchRecv(addr, pkg) {
-      registeredListeners.push({ addr, pkg });
+      registered.push({ addr, pkg });
     },
-    sendNotification(addr, msg) {
-      notifications.push({ addr, msg });
+    sendNotification(addr, message) {
+      notifications.push({ addr, message });
     },
     removeNotification(addr, id) {
       removedNotifications.push({ addr, id });
@@ -177,276 +39,254 @@ test("end-to-end bridge: T3 RPC approval -> watch notification & sync -> wrist d
     },
     clearTimer() {},
   });
-
   bridge.updateConfig({
     serverUrl: "https://demo.connect.t3.codes",
     accessToken: "tok_demo",
     deviceAddr: "AA:BB:CC:DD:EE:FF",
     envLabel: "Home PC",
   });
+  return { bridge, frames, watchPackets, notifications, removedNotifications, registered };
+}
 
-  assert.equal(bridge.connect(), true);
-  assert.equal(registeredListeners.length, 1);
-  assert.equal(registeredListeners[0].pkg, WATCH_APP_PACKAGE);
+function sendFrame(bridge, frame) {
+  bridge.handleWsPluginEvent(JSON.stringify({ id: WS_ID, type: "text", data: JSON.stringify(frame) }));
+}
 
-  // 1. Bridge should immediately subscribe to shell stream
-  assert.equal(sentWsFrames[0].tag, "orchestration.subscribeShell");
-  const shellSubId = sentWsFrames[0].id;
-
-  // 2. Simulate T3 pushing snapshot with two pending approvals (one normal, one high-risk)
-  const snapshotFrame = {
+function snapshotFrame(shellSubId, threads) {
+  return {
     _tag: "Chunk",
     requestId: shellSubId,
-    values: [
-      {
-        kind: "snapshot",
-        snapshot: {
-          threads: [
-            {
-              id: "thr_safe",
-              title: "Unit Tests",
-              pendingRuntimeRequest: {
-                id: "req_safe",
-                kind: "command",
-                createdAt: "2026-12-06T00:00:01Z",
-              },
-            },
-            {
-              id: "thr_danger",
-              title: "Cleanup Script",
-              pendingRuntimeRequest: {
-                id: "req_danger",
-                kind: "command",
-                createdAt: "2026-12-06T00:00:02Z",
-              },
-            },
-          ],
-        },
-      },
-    ],
+    values: [{ kind: "snapshot", snapshot: { threads } }],
   };
+}
 
-  bridge.handleWsPluginEvent(
-    JSON.stringify({ id: 42, type: "text", data: JSON.stringify(snapshotFrame) }),
-  );
-
-  // Should request projection details for both threads
-  const projReqs = sentWsFrames.filter((f) => f.tag === "orchestration.getThreadProjection");
-  assert.equal(projReqs.length, 2);
-  assert.deepEqual(sentWsFrames.find((frame) => frame._tag === "Ack"), { _tag: "Ack", requestId: shellSubId });
-  assert.ok(watchPackets.at(-1).data.items.every((item) => item.blocked));
-  bridge.handleWatchMessage({ op: "decide", id: "req_danger", tid: "thr_danger", d: "accept" });
-  assert.equal(watchPackets.at(-1).data.ok, false);
-  assert.ok(sentWsFrames.every((frame) => frame.tag !== "orchestration.dispatchCommand"));
-
-  // 3. Respond with thread projection details
-  for (const req of projReqs) {
-    const isDanger = req.payload.threadId === "thr_danger";
-    const exitFrame = {
-      _tag: "Exit",
-      requestId: req.id,
-      exit: {
-        _tag: "Success",
-        value: {
-          runtimeRequests: [],
-          turnItems: [
-            {
-              type: "approval_request",
-              requestId: isDanger ? "req_danger" : "req_safe",
-              requestKind: "command",
-              prompt: isDanger ? "rm -rf ./production-db" : "npm test",
-              reason: isDanger ? "Clean directory" : "Verify test suite",
-              options: [{ decision: "accept", label: "Accept" }, { decision: "decline", label: "Decline" }],
-            },
-          ],
-        },
+function projectionFrame(requestId, requestIdValue, prompt, requestKind = "command", reason = "") {
+  return {
+    _tag: "Exit",
+    requestId,
+    exit: {
+      _tag: "Success",
+      value: {
+        runtimeRequests: [],
+        visibleTurnItems: [
+          { type: "approval_request", requestId: requestIdValue, requestKind, prompt, reason },
+        ],
+        turnItems: [],
       },
-    };
-    bridge.handleWsPluginEvent(
-      JSON.stringify({ id: 42, type: "text", data: JSON.stringify(exitFrame) }),
-    );
-  }
+    },
+  };
+}
 
-  // Watch should have received updated state + focus notification
-  const latestState = watchPackets.at(-1).data;
-  assert.equal(latestState.op, "state");
-  assert.equal(latestState.items.length, 2);
-  assert.equal(latestState.items[0].p, "npm test");
-  assert.equal(latestState.items[0].blocked, false);
-  assert.equal(latestState.items[1].p, "rm -rf ./production-db");
-  assert.equal(latestState.items[1].blocked, true);
+function lastPacket(packets, type) {
+  return packets.filter((packet) => packet.data.t === type).at(-1)?.data;
+}
+
+function lastState(packets) {
+  return lastPacket(packets, "state");
+}
+
+function lastAck(packets) {
+  return lastPacket(packets, "ack");
+}
+
+test("bridge starts closed, goes online only after the first T3 snapshot", () => {
+  const { bridge, frames, watchPackets, registered } = createBridge();
+  assert.equal(bridge.connect(), true);
+  assert.deepEqual(registered, [{ addr: "AA:BB:CC:DD:EE:FF", pkg: WATCH_APP_PACKAGE }]);
+  assert.equal(frames[0].tag, "orchestration.subscribeShell");
+
+  const initialState = lastState(watchPackets);
+  assert.equal(initialState.v, 2);
+  assert.equal(initialState.t, "state");
+  assert.equal(initialState.online, false);
+  assert.equal(initialState.total, 0);
+
+  const shellSubId = frames[0].id;
+  sendFrame(bridge, snapshotFrame(shellSubId, [
+    { id: "thr_safe", title: "Unit Tests", pendingRuntimeRequest: { id: "req_safe", kind: "command", createdAt: "2026-12-06T00:00:01Z" } },
+  ]));
+  assert.equal(bridge.firstSnapshotSeen, true);
+  assert.equal(lastState(watchPackets).online, true);
+});
+
+test("bridge enriches details, enforces acts, and dispatches only explicit decisions", () => {
+  const { bridge, frames, watchPackets, notifications, removedNotifications } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+
+  sendFrame(bridge, snapshotFrame(shellSubId, [
+    {
+      id: "thr_safe",
+      title: "Unit Tests",
+      pendingRuntimeRequest: { id: "req_safe", kind: "command", createdAt: "2026-12-06T00:00:01Z" },
+    },
+    {
+      id: "thr_danger",
+      title: "Cleanup Script",
+      pendingRuntimeRequest: { id: "req_danger", kind: "command", createdAt: "2026-12-06T00:00:02Z" },
+    },
+  ]));
+
+  assert.equal(lastState(watchPackets).total, 2);
+  assert.deepEqual(lastState(watchPackets).items.map((item) => item.acts), [["decline"], ["decline"]]);
   assert.ok(notifications.length >= 1);
   bridge.updateConfig({ enableFocusNotification: false });
   assert.equal(removedNotifications.length, 1);
-  const notificationCount = notifications.length;
+  const before = notifications.length;
   bridge.updateConfig({ enableFocusNotification: true });
-  assert.equal(notifications.length, notificationCount + 1);
-  bridge.handleWatchMessage({ op: "decide", id: "req_safe", tid: "thr_safe", d: "acceptForSession" });
-  assert.equal(watchPackets.at(-1).data.ok, false);
-  assert.ok(sentWsFrames.every((frame) => frame.tag !== "orchestration.dispatchCommand"));
+  assert.equal(notifications.length, before + 1);
 
-  // 4. Band tries to approve high-risk item -> MUST be blocked by bridge!
-  bridge.handleWatchMessage(
-    JSON.stringify({
-      addr: "AA:BB:CC:DD:EE:FF",
-      data: JSON.stringify({
-        v: 1,
-        op: "decide",
-        id: "req_danger",
-        tid: "thr_danger",
-        d: "accept",
-      }),
-    }),
-  );
-  assert.equal(watchPackets.at(-1).data.op, "ack");
-  assert.equal(watchPackets.at(-1).data.ok, false);
-  assert.equal(
-    sentWsFrames.filter((f) => f.tag === "orchestration.dispatchCommand").length,
-    0,
-  );
+  const projections = frames.filter((frame) => frame.tag === "orchestration.getThreadProjection");
+  assert.equal(projections.length, 2);
+  for (const request of projections) {
+    const danger = request.payload.threadId === "thr_danger";
+    sendFrame(bridge, projectionFrame(
+      request.id,
+      danger ? "req_danger" : "req_safe",
+      danger ? "rm -rf ./production-db" : "npm test",
+      "command",
+      danger ? "Clean directory" : "Verify test suite",
+    ));
+  }
 
-  // 5. Band declines high-risk item -> allowed!
-  bridge.handleWatchMessage(
-    JSON.stringify({
-      v: 1,
-      op: "decide",
-      id: "req_danger",
-      tid: "thr_danger",
-      d: "decline",
-    }),
-  );
-  const declineCmd = sentWsFrames.find(
-    (f) => f.tag === "orchestration.dispatchCommand" && f.payload.requestId === "req_danger",
-  );
-  assert.ok(declineCmd);
-  assert.equal(declineCmd.payload.type, "runtime-request.respond");
-  assert.equal(declineCmd.payload.decision, "decline");
+  const state = lastState(watchPackets);
+  assert.equal(state.total, 2);
+  assert.equal(state.items[0].p, "npm test");
+  assert.equal(state.items[0].risk, "low");
+  assert.deepEqual(state.items[0].acts, ["accept", "decline"]);
+  assert.equal(state.items[1].p, "rm -rf ./production-db");
+  assert.equal(state.items[1].risk, "high");
+  assert.deepEqual(state.items[1].acts, ["decline"]);
 
-  // Server confirms decline
-  bridge.handleWsPluginEvent(
-    JSON.stringify({
-      id: 42,
-      type: "text",
-      data: JSON.stringify({
-        _tag: "Exit",
-        requestId: declineCmd.id,
-        exit: { _tag: "Success", value: {} },
-      }),
-    }),
-  );
+  const safe = bridge.getEnrichedApprovals().find((item) => item.requestId === "req_safe");
+  const safeRev = computeItemRevision(safe);
+  const beforeDispatch = frames.length;
+  bridge.handleWatchMessage({
+    v: 2,
+    t: "decide",
+    id: "req_safe",
+    tid: "thr_safe",
+    rev: safeRev,
+    d: "accept",
+    opId: "op-1",
+  });
+  const dispatch = frames.slice(beforeDispatch).find((frame) => frame.tag === "orchestration.dispatchCommand");
+  assert.ok(dispatch);
+  assert.equal(dispatch.payload.type, "runtime-request.respond");
+  assert.equal(dispatch.payload.decision, "accept");
+  assert.equal("acceptForSession" in dispatch.payload, false);
+  assert.equal("acceptAlways" in dispatch.payload, false);
 
-  // 6. Band approves safe item
-  bridge.handleWatchMessage(
-    JSON.stringify({
-      v: 1,
-      op: "decide",
-      id: "req_safe",
-      tid: "thr_safe",
-      d: "accept",
-    }),
-  );
-  const acceptCmd = sentWsFrames.find(
-    (f) => f.tag === "orchestration.dispatchCommand" && f.payload.requestId === "req_safe",
-  );
-  assert.ok(acceptCmd);
-  assert.equal(acceptCmd.payload.decision, "accept");
-
-  // Server confirms accept -> queue becomes empty -> focus notification removed
-  bridge.handleWsPluginEvent(
-    JSON.stringify({
-      id: 42,
-      type: "text",
-      data: JSON.stringify({
-        _tag: "Exit",
-        requestId: acceptCmd.id,
-        exit: { _tag: "Success", value: {} },
-      }),
-    }),
-  );
-
-  assert.equal(bridge.getEnrichedApprovals().length, 0);
-  assert.ok(removedNotifications.length >= 1);
+  sendFrame(bridge, { _tag: "Exit", requestId: dispatch.id, exit: { _tag: "Success", value: null } });
+  const ack = lastAck(watchPackets);
+  assert.equal(ack.v, 2);
+  assert.equal(ack.t, "ack");
+  assert.equal(ack.id, "req_safe");
+  assert.equal(ack.rev, safeRev);
+  assert.equal(ack.opId, "op-1");
+  assert.equal(ack.status, "applied");
+  assert.equal(lastState(watchPackets).total, 1);
 });
 
-test("a failed WebSocket send leaves the bridge offline and schedules reconnect once", () => {
-  const states = [];
-  const closed = [];
-  const timers = [];
-  const bridge = new T3BandBridge({
-    wsConnect: () => ({ id: 42 }),
-    wsSendText: () => { throw new Error("closed before subscribe"); },
-    wsClose: (id) => closed.push(id),
-    registerWatchRecv() {},
-    sendToWatch: (_addr, _pkg, packet) => states.push(JSON.parse(packet)),
-    setTimeout: (_delay, payload) => timers.push(payload),
-  });
-  bridge.updateConfig({ serverUrl: "https://example.test", accessToken: "test", deviceAddr: "band" });
-  assert.equal(bridge.connect(), false);
-  assert.equal(bridge.wsConnected, false);
-  assert.deepEqual(closed, [42]);
-  assert.deepEqual(timers, ["t3_reconnect"]);
-  assert.equal(states.at(-1).ok, false);
-  assert.match(states.at(-1).err, /closed before subscribe/);
-  bridge.handleWsPluginEvent(JSON.stringify({
-    eventName: "t3_ws", host: true, payload: JSON.stringify({ id: 42, type: "closed" }),
+test("bridge rejects forged session approvals, stale revisions and expired ids", () => {
+  const { bridge, frames, watchPackets } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+  sendFrame(bridge, snapshotFrame(shellSubId, [
+    { id: "thr_danger", title: "Cleanup", pendingRuntimeRequest: { id: "req_danger", kind: "command", createdAt: "2026-12-06T00:00:02Z" } },
+  ]));
+  const projection = frames.find((frame) => frame.tag === "orchestration.getThreadProjection");
+  sendFrame(bridge, projectionFrame(projection.id, "req_danger", "rm -rf ./production-db"));
+
+  const danger = bridge.getEnrichedApprovals()[0];
+  const rev = computeItemRevision(danger);
+  const dispatchCount = () => frames.filter((frame) => frame.tag === "orchestration.dispatchCommand").length;
+  const before = dispatchCount();
+
+  for (const decision of ["acceptAlways", "acceptForSession"]) {
+    bridge.handleWatchMessage({ v: 2, t: "decide", id: "req_danger", tid: "thr_danger", rev, d: decision, opId: `op-${decision}` });
+    assert.equal(dispatchCount(), before);
+    assert.equal(lastState(watchPackets).t, "state");
+  }
+
+  bridge.handleWatchMessage({ v: 2, t: "decide", id: "req_danger", tid: "thr_danger", rev: "ffffffffffffffff", d: "accept", opId: "op-stale" });
+  assert.equal(dispatchCount(), before);
+  assert.equal(lastAck(watchPackets).status, "expired");
+  assert.equal(lastAck(watchPackets).rev, rev);
+
+  bridge.handleWatchMessage({ v: 2, t: "decide", id: "req_danger", tid: "thr_danger", rev, d: "accept", opId: "op-danger" });
+  assert.equal(dispatchCount(), before);
+  assert.equal(lastAck(watchPackets).status, "rejected");
+
+  bridge.handleWatchMessage({ v: 2, t: "decide", id: "req_missing", tid: "thr_missing", rev: "0123456789abcdef", d: "accept", opId: "op-missing" });
+  assert.equal(dispatchCount(), before);
+  assert.equal(lastAck(watchPackets).status, "expired");
+});
+
+test("userOnly requests offer no actions and cannot be decided on the band", () => {
+  const { bridge, frames, watchPackets } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+  sendFrame(bridge, snapshotFrame(shellSubId, [
+    { id: "thr_input", title: "Input", pendingRuntimeRequest: { id: "req_input", kind: "user_input", createdAt: "2026-12-06T00:00:03Z" } },
+  ]));
+  const item = bridge.getEnrichedApprovals()[0];
+  assert.equal(item.userOnly, true);
+  assert.deepEqual(lastState(watchPackets).items[0].acts, []);
+  const rev = computeItemRevision(item);
+  const before = frames.filter((frame) => frame.tag === "orchestration.dispatchCommand").length;
+  bridge.handleWatchMessage({ v: 2, t: "decide", id: "req_input", tid: "thr_input", rev, d: "accept", opId: "op-input" });
+  assert.equal(frames.filter((frame) => frame.tag === "orchestration.dispatchCommand").length, before);
+  assert.equal(lastAck(watchPackets).status, "rejected");
+  assert.match(lastAck(watchPackets).msg, /手机/);
+});
+
+test("bridge rejects decisions before the first snapshot and honours ping/page/sync", () => {
+  const { bridge, frames, watchPackets } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+  bridge.handleWatchMessage({ v: 2, t: "decide", id: "req", tid: "thr", rev: "0123456789abcdef", d: "accept", opId: "op-early" });
+  assert.equal(lastAck(watchPackets).status, "failed");
+
+  sendFrame(bridge, snapshotFrame(shellSubId, []));
+  const before = watchPackets.length;
+  bridge.handleWatchMessage({ v: 2, t: "ping", n: 5 });
+  assert.equal(watchPackets.length, before + 1);
+  assert.equal(lastState(watchPackets).t, "state");
+
+  bridge.handleWatchMessage({ v: 2, t: "sync" });
+  assert.equal(lastState(watchPackets).page, 1);
+  bridge.handleWatchMessage({ v: 2, t: "page", page: 2 });
+  assert.equal(lastState(watchPackets).page, 1, "empty queue clamps to page 1");
+  bridge.handleWatchMessage({ v: 2, t: "page", page: 1 });
+  assert.equal(lastState(watchPackets).page, 1);
+
+  const payloadText = JSON.stringify({ v: 2, t: "sync" });
+  bridge.handleWatchMessage(JSON.stringify({ addr: "AA:BB:CC:DD:EE:FF", pkgName: WATCH_APP_PACKAGE, payloadText }));
+  assert.equal(lastState(watchPackets).t, "state");
+  const count = watchPackets.length;
+  bridge.handleWatchMessage(JSON.stringify({ addr: "other", pkgName: WATCH_APP_PACKAGE, payloadText }));
+  assert.equal(watchPackets.length, count);
+});
+
+test("bridge paginates the watch state and keeps the total phone-owned", () => {
+  const { bridge, frames, watchPackets } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+  const threads = Array.from({ length: 7 }, (_, index) => ({
+    id: `thr_${index}`,
+    title: `Thread ${index}`,
+    pendingRuntimeRequest: { id: `req_${index}`, kind: "command", createdAt: `2026-12-06T00:00:0${index}Z` },
   }));
-  assert.equal(timers.length, 1);
-});
+  sendFrame(bridge, snapshotFrame(shellSubId, threads));
+  assert.equal(lastState(watchPackets).total, 7);
+  assert.equal(lastState(watchPackets).page, 1);
+  assert.equal(lastState(watchPackets).hasMore, true);
 
-test("T3ApprovalClient handles live thread.updated clearing from mobile T3 app", () => {
-  const frames = [];
-  let snapshots = [];
-  const client = new T3ApprovalClient({
-    sendFrame: (s) => frames.push(JSON.parse(s)),
-    onApprovalsChanged: (items) => {
-      snapshots = items;
-    },
-  });
-  client.start();
-  const subId = frames[0].id;
-
-  client.handleTextFrame(
-    JSON.stringify({
-      _tag: "Chunk",
-      requestId: subId,
-      values: [
-        {
-          kind: "thread.updated",
-          sequence: 1,
-          location: "active",
-          thread: {
-            id: "thr_1",
-            title: "Mobile Sync Test",
-            pendingRuntimeRequest: {
-              id: "req_1",
-              kind: "file-change",
-              createdAt: "2026-12-06T00:01:00Z",
-            },
-          },
-        },
-      ],
-    }),
-  );
-  assert.equal(snapshots.length, 1);
-
-  // Approved on official T3 Mobile app -> server emits thread.updated with null pendingRuntimeRequest
-  client.handleTextFrame(
-    JSON.stringify({
-      _tag: "Chunk",
-      requestId: subId,
-      values: [
-        {
-          kind: "thread.updated",
-          sequence: 2,
-          location: "active",
-          thread: {
-            id: "thr_1",
-            title: "Mobile Sync Test",
-            pendingRuntimeRequest: null,
-          },
-        },
-      ],
-    }),
-  );
-  assert.equal(snapshots.length, 0);
+  bridge.handleWatchMessage({ v: 2, t: "page", page: 3 });
+  const page3 = lastState(watchPackets);
+  assert.equal(page3.page, 3);
+  assert.equal(page3.total, 7);
+  assert.equal(page3.hasMore, false);
+  assert.equal(page3.items.length, 1);
 });

@@ -211,12 +211,8 @@ test("AstroBox v4 loads, renders, handles UI input and reconnects with the pinne
   assert.equal(root.props.class, "box-border");
   assert.ok(root.children.every((child) => child.width === "100%" && child.minWidthPx === 0));
   assert.ok(root.children.filter((child) => child.type === "P").every((child) => child.props.class.includes("break-words")));
-  assert.ok(root.children.some((child) => /高危操作禁止手环直批：已开启/.test(child.content)));
-  const safetyLabel = () => root.children.find((child) => child.listener?.id === "btn_toggle_safety").content;
-  await event.onUiEvent("btn_toggle_safety", "CLICK", '{"type":"click"}');
-  assert.match(safetyLabel(), /已关闭/);
-  await event.onUiEvent("btn_toggle_safety", "CLICK", '{"type":"click"}');
-  assert.match(safetyLabel(), /已开启/);
+  assert.ok(root.children.some((child) => /高危操作禁止手环直批：始终开启（Fail-Closed 白名单）/.test(child.content)));
+  assert.equal(root.children.some((child) => child.listener?.id === "btn_toggle_safety"), false);
   assert.ok(root.children.some((child) => child.listener?.id === "input_server_url" && child.listener.event === "CHANGE"));
   assert.equal(await event.onUiEvent("input_server_url", "CHANGE", " example.test "), "");
   assert.ok(root.children.some((child) => child.content === "example.test"));
@@ -278,14 +274,25 @@ test("AstroBox 2.2.6 CHANGE fields supply the URL, pairing code and token as tex
 test("AstroBox device-action refreshes the band and interconnect-message unwraps its JSON text", async () => {
   await event.onUiRender("settings");
   const pkgName = "com.t3band.approver";
-  const payloadText = '{"v":1,"op":"sync"}';
+  const payloadText = '{"v":2,"t":"sync"}';
   const message = { addr: "band", pkgName, payloadText, payloadHex: Buffer.from(payloadText).toString("hex") };
   watchSends.length = 0;
   await event.onEvent("interconnect-message", JSON.stringify(message));
   assert.equal(watchSends.length, 1);
-  assert.deepEqual(watchSends[0], {
-    addr: "band", pkgName, payload: { v: 1, op: "state", ok: true, env: "T3 Connect", err: "", total: 0, items: [] },
-  });
+  const packet = watchSends[0];
+  assert.equal(packet.addr, "band");
+  assert.equal(packet.pkgName, pkgName);
+  assert.equal(packet.payload.v, 2);
+  assert.equal(packet.payload.t, "state");
+  assert.equal(packet.payload.online, false);
+  assert.equal(packet.payload.syncedAt, 0);
+  assert.equal(typeof packet.payload.seq, "number");
+  assert.equal(packet.payload.page, 1);
+  assert.equal(packet.payload.pageSize, 3);
+  assert.equal(packet.payload.total, 0);
+  assert.equal(packet.payload.hasMore, false);
+  assert.equal(packet.payload.env, "T3 Connect");
+  assert.deepEqual(packet.payload.items, []);
   await event.onEvent("interconnect-message", JSON.stringify({ ...message, addr: "another-band" }));
   await event.onEvent("interconnect-message", JSON.stringify({ ...message, pkgName: "other.app" }));
   assert.equal(watchSends.length, 1);
@@ -317,7 +324,7 @@ test("saved settings reload, reconnect, and clear the token without erasing othe
     const hasText = (text) => root.children.some((child) => child.content.includes(text));
     assert.equal(hasText("https://example.test"), true);
     assert.equal(hasText("当前手环：未检测到已连接手环"), true);
-    assert.equal(hasText("高危操作禁止手环直批：已关闭"), true);
+    assert.equal(hasText("高危操作禁止手环直批：始终开启（Fail-Closed 白名单）"), true);
     assert.equal(hasText("手环焦点通知提醒：已关闭"), true);
     assert.equal(hasText("test-token"), false);
     const connects = connectionCount;
@@ -337,6 +344,30 @@ test("saved settings reload, reconnect, and clear the token without erasing othe
   }
 });
 
+test("changing the server URL clears the saved bearer token", async () => {
+  devices = [{ name: "Mi Band 10 Pro", addr: "band" }];
+  const settings = {
+    serverUrl: "https://old.example.test",
+    accessToken: "old-token",
+    deviceAddr: "band",
+    blockHighRiskOnWatch: false,
+    enableFocusNotification: true,
+  };
+  writeFileSync(configFile, JSON.stringify(settings));
+  const { lifecycle, event } = await import("../astrobox-plugin/src/plugin.js?urlclear");
+  await lifecycle.onLoad();
+  await event.onUiRender("settings");
+  await event.onUiEvent("input_server_url", "CHANGE", "https://new.example.test");
+  const saved = JSON.parse(readFileSync(configFile, "utf8"));
+  assert.equal(saved.serverUrl, "https://new.example.test");
+  assert.equal(saved.accessToken, "");
+  assert.equal(saved.deviceAddr, "band");
+  assert.equal(saved.blockHighRiskOnWatch, false);
+  assert.ok(root.children.some((child) => child.content === "Bearer Token：未设置"));
+  assert.ok(root.children.some((child) => /服务地址已变更，已清除旧 Token/.test(child.content)));
+  devices = [{ name: "Mi Band 10 Pro", addr: "new-band" }];
+});
+
 test("invalid JSON falls back to defaults and a failed save reports the issue", async () => {
   writeFileSync(configFile, '{"accessToken":"token-fragment"');
   const { event } = await import("../astrobox-plugin/src/plugin.js?corrupt");
@@ -345,7 +376,7 @@ test("invalid JSON falls back to defaults and a failed save reports the issue", 
     await event.onUiRender("settings");
     const hasText = (text) => root.children.some((child) => child.content.includes(text));
     assert.equal(hasText("读取本地配置失败"), true);
-    assert.equal(hasText("高危操作禁止手环直批：已开启"), true);
+    assert.equal(hasText("高危操作禁止手环直批：始终开启（Fail-Closed 白名单）"), true);
     assert.equal(hasText("token-fragment"), false);
     renameError = new Error("test write failure");
     await event.onUiEvent("input_server_url", "CHANGE", "https://example.test");

@@ -207,7 +207,7 @@ export class T3ApprovalClient {
   /**
    * Dispatch `runtime-request.respond` to approve or decline a pending request.
    */
-  respond({ threadId, requestId, decision, feedback }) {
+  respond({ threadId, requestId, decision, opId, feedback }) {
     const id = String(this.nextRpcId++);
     const commandId = `band-${Date.now()}-${id}`;
     this.pendingRpcMeta.set(id, {
@@ -215,6 +215,7 @@ export class T3ApprovalClient {
       threadId,
       requestId,
       decision,
+      opId,
     });
 
     const payload = {
@@ -322,6 +323,8 @@ export class T3ApprovalClient {
           }
           this.hooks.onDecisionResult?.({
             requestId: meta.requestId,
+            threadId: meta.threadId,
+            opId: meta.opId,
             ok: true,
             decision: meta.decision,
             message: "已提交",
@@ -331,6 +334,8 @@ export class T3ApprovalClient {
           const errMsg = this._extractExitError(exit) || "T3 拒绝了审批请求";
           this.hooks.onDecisionResult?.({
             requestId: meta.requestId,
+            threadId: meta.threadId,
+            opId: meta.opId,
             ok: false,
             decision: meta.decision,
             message: errMsg,
@@ -352,9 +357,10 @@ export class T3ApprovalClient {
     if (!item || typeof item !== "object") return false;
 
     if (item.kind === "snapshot" && item.snapshot) {
-      // Repository identity refreshes reuse `snapshot` with an empty thread list.
-      if (Array.isArray(item.resolvedRepositoryIdentityRoots)) return false;
       const threads = Array.isArray(item.snapshot.threads) ? item.snapshot.threads : [];
+      // Repository identity refreshes reuse `snapshot` with an empty thread list.
+      // A roots payload that still carries threads is a real snapshot and must not be dropped.
+      if (Array.isArray(item.resolvedRepositoryIdentityRoots) && threads.length === 0) return false;
       const snapshotIds = new Set(threads.map((thread) => thread.id));
       for (const threadId of this.threads.keys()) {
         if (!snapshotIds.has(threadId)) this._removeThread(threadId);
@@ -362,6 +368,7 @@ export class T3ApprovalClient {
       for (const thread of threads) {
         this._upsertThread(thread);
       }
+      this.hooks.onSnapshotSeen?.();
       return true;
     }
 

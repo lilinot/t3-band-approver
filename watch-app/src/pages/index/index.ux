@@ -5,7 +5,10 @@
       <div class="header">
         <div class="status-group">
           <div class="status-dot {{ statusDotClass }}"></div>
-          <text class="header-title">{{ probeText || envLabel }}</text>
+          <div class="status-labels">
+            <text class="header-title">{{ probeText || envLabel }}</text>
+            <text class="status-sub">{{ statusText }}</text>
+          </div>
         </div>
         <div class="refresh-btn" onclick="requestSync">
           <text class="refresh-text">{{ syncing ? '...' : '刷新' }}</text>
@@ -21,11 +24,11 @@
       <div class="main" if="{{ items.length > 0 && currentItem }}">
         <!-- 队列切换栏 -->
         <div class="pager-row">
-          <div class="pager-btn {{ currentIndex === 0 ? 'btn-disabled' : '' }}" onclick="prevItem">
+          <div class="pager-btn {{ prevDisabled ? 'btn-disabled' : '' }}" onclick="prevItem">
             <text class="pager-btn-text">&lt;</text>
           </div>
-          <text class="pager-count">待批 {{ currentIndex + 1 }} / {{ totalCount }}</text>
-          <div class="pager-btn {{ currentIndex >= items.length - 1 ? 'btn-disabled' : '' }}" onclick="nextItem">
+          <text class="pager-count">待批 {{ currentPosition }} / {{ totalCount }}</text>
+          <div class="pager-btn {{ nextDisabled ? 'btn-disabled' : '' }}" onclick="nextItem">
             <text class="pager-btn-text">&gt;</text>
           </div>
         </div>
@@ -42,7 +45,7 @@
 
         <!-- 线程标题与请求时间 -->
         <div class="card-heading">
-          <text class="thread-title">{{ currentItem.t }}</text>
+          <text class="thread-title">{{ currentItem.title }}</text>
           <text class="item-age" if="{{ currentAge !== '' }}">{{ currentAge }}</text>
         </div>
 
@@ -50,30 +53,38 @@
         <scroll class="detail-box {{ bannerText !== '' ? 'detail-box-compact' : '' }}" scroll-y="true">
           <text class="detail-prompt">{{ currentItem.p }}</text>
           <text class="detail-reason" if="{{ currentItem.r !== '' }}">原因: {{ currentItem.r }}</text>
+          <text class="detail-trunc" if="{{ currentItem.trunc }}">摘要已截断，完整内容请在手机查看</text>
         </scroll>
 
-        <!-- 锁定高危提示 -->
-        <div class="locked-box" if="{{ currentItem.blocked }}">
-          <text class="locked-text">高危/隐私项，请在手机 T3 审核</text>
+        <!-- acts 为空：仅手机处理 -->
+        <div class="locked-box" if="{{ actsEmpty }}">
+          <text class="locked-text">请前往手机处理</text>
+          <text class="detail-reason">此请求仅支持在手机 T3 确认</text>
+        </div>
+
+        <!-- 仅含 decline：手机批准，手环可拒绝 -->
+        <div class="locked-box" if="{{ declineOnly }}">
+          <text class="locked-text">仅手机批准</text>
+          <text class="detail-reason">{{ currentItem.riskNote || '该请求需在手机 T3 批准' }}</text>
           <div class="action-row">
-            <div class="btn btn-decline btn-wide" onclick="submitDecision('decline')">
-              <text class="btn-text">{{ submitting ? '提交中...' : '直接拒绝' }}</text>
+            <div class="btn btn-decline btn-wide {{ submitting ? 'btn-disabled' : '' }}" onclick="submitDecision('decline')">
+              <text class="btn-text">{{ submitting ? '提交中...' : '拒绝' }}</text>
             </div>
           </div>
         </div>
 
-        <!-- 正常批阅操作区 -->
-        <div class="actions" if="{{ !currentItem.blocked }}">
+        <!-- 含 accept：批准（需确认）与拒绝 -->
+        <div class="actions" if="{{ hasAccept }}">
           <div class="action-row">
-            <div class="btn btn-decline" onclick="submitDecision('decline')">
+            <div class="btn btn-decline {{ submitting ? 'btn-disabled' : '' }}" onclick="submitDecision('decline')">
               <text class="btn-text">{{ submitting ? '...' : '拒绝' }}</text>
             </div>
-            <div class="btn btn-accept" onclick="onTapAccept">
-              <text class="btn-text">{{ submitting ? '...' : '批准' }}</text>
+            <div class="btn btn-accept {{ acceptDisabled ? 'btn-disabled' : '' }}" onclick="onTapAccept">
+              <text class="btn-text">{{ submitting ? '...' : '批准（需确认）' }}</text>
             </div>
           </div>
-          <div class="btn-session" onclick="onTapAcceptSession">
-            <text class="btn-session-text">本次会话同类放行</text>
+          <div class="stale-hint" if="{{ acceptDisabled }}">
+            <text class="stale-text">{{ staleHint }}</text>
           </div>
         </div>
       </div>
@@ -89,7 +100,7 @@
       </div>
     </div>
 
-    <!-- 高危二次确认遮罩 -->
+    <!-- 二次确认遮罩：提交时携带不可变快照 rev -->
     <div class="modal-mask" if="{{ confirmVisible }}">
       <div class="modal-card">
         <text class="modal-title">二次确认</text>
@@ -99,7 +110,7 @@
             <text class="btn-text">取消</text>
           </div>
           <div class="modal-btn modal-ok" onclick="confirmSubmit">
-            <text class="btn-text">确认执行</text>
+            <text class="btn-text">确认批准</text>
           </div>
         </div>
       </div>
@@ -126,7 +137,7 @@
 
   .header {
     width: 308px;
-    height: 40px;
+    height: 48px;
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
@@ -499,18 +510,56 @@
   .modal-ok {
     background-color: #d97706;
   }
+
+  .status-labels {
+    flex-direction: column;
+    margin-left: 2px;
+  }
+
+  .status-sub {
+    font-size: 12px;
+    color: #94a3b8;
+    margin-top: 2px;
+    max-width: 200px;
+    lines: 1;
+    text-overflow: ellipsis;
+  }
+
+  .detail-trunc {
+    font-size: 15px;
+    color: #fbbf24;
+    margin-top: 6px;
+  }
+
+  .stale-hint {
+    width: 308px;
+    margin-top: 6px;
+    align-items: center;
+  }
+
+  .stale-text {
+    font-size: 15px;
+    color: #fbbf24;
+  }
 </style>
 
 <script>
   import interconnect from '@system.interconnect'
   import vibrator from '@system.vibrator'
   import {
+    PROTOCOL_VERSION,
     kindLabel,
     riskLabel,
     formatRelativeTime,
+    formatSyncText,
+    isStateStale,
     buildSyncPayload,
+    buildPagePayload,
     buildDecidePayload,
-    safeParsePacket
+    buildPongPayload,
+    createOpId,
+    safeParsePacket,
+    itemMatchesSnapshot
   } from '../../common/protocol.js'
 
   export default {
@@ -525,10 +574,14 @@
       totalCount: 0,
       items: [],
       currentIndex: 0,
+      page: 1,
+      pageSize: 3,
+      hasMore: false,
+      syncedAt: 0,
+      seq: 0,
       nowMs: 0,
       confirmVisible: false,
-      confirmItem: null,
-      confirmDecision: '',
+      confirmSnapshot: null,
       confirmMessage: ''
     },
 
@@ -551,22 +604,71 @@
       },
       currentRiskBadgeClass() {
         if (!this.currentItem) return 'badge-low'
-        if (this.currentItem.blocked || this.currentItem.risk === 'high') return 'badge-high'
+        var acts = this.currentItem.acts || []
+        if (acts.length === 0 || acts.indexOf('accept') < 0) return 'badge-high'
+        if (this.currentItem.risk === 'high') return 'badge-high'
         if (this.currentItem.risk === 'medium') return 'badge-medium'
         return 'badge-low'
       },
+      currentActs() {
+        return this.currentItem && this.currentItem.acts ? this.currentItem.acts : []
+      },
+      actsEmpty() {
+        return this.currentActs.length === 0
+      },
+      hasAccept() {
+        return this.currentActs.indexOf('accept') >= 0
+      },
+      declineOnly() {
+        return this.currentActs.indexOf('accept') < 0 && this.currentActs.indexOf('decline') >= 0
+      },
+      stateStale() {
+        return isStateStale(this.syncedAt, this.nowMs, 60000)
+      },
+      acceptDisabled() {
+        if (this.submitting) return true
+        if (!this.t3Online) return true
+        return this.stateStale
+      },
+      staleHint() {
+        if (!this.t3Online) return '手机离线，暂不能批准'
+        if (this.stateStale) return '状态已过期，请刷新后重试'
+        return ''
+      },
+      currentPosition() {
+        if (!this.currentItem) return 0
+        var base = (this.page - 1) * this.pageSize
+        var pos = base + this.currentIndex + 1
+        if (this.totalCount > 0 && pos > this.totalCount) return this.totalCount
+        return pos
+      },
+      prevDisabled() {
+        return this.currentIndex === 0 && this.page <= 1
+      },
+      nextDisabled() {
+        return this.currentIndex >= this.items.length - 1 && !this.hasMore
+      },
       statusDotClass() {
-        if (this.connected && this.t3Online) return 'dot-ok'
-        if (this.connected) return 'dot-warn'
-        return 'dot-err'
+        if (!this.connected) return 'dot-err'
+        if (this.syncing) return 'dot-warn'
+        if (this.t3Online) return 'dot-ok'
+        return 'dot-warn'
+      },
+      statusText() {
+        if (!this.connected) return '未连接手机'
+        if (this.syncing) return '同步中…'
+        if (!this.t3Online) return '手机离线'
+        return '已连接 · ' + formatSyncText(this.syncedAt, this.nowMs)
       },
       emptyTitle() {
         if (!this.connected) return '等待手机连接'
-        if (!this.t3Online) return 'T3 未连接'
+        if (this.syncing) return '同步中'
+        if (!this.t3Online) return '手机离线'
         return '暂无待批阅'
       },
       emptyDesc() {
         if (!this.connected) return '请确保安卓手机上的 AstroBox 已连接本手环并启用 T3 批阅插件'
+        if (this.syncing) return '正在从手机获取最新审批状态'
         if (!this.t3Online) return this.bannerText || '请在手机 AstroBox 插件页检查 T3 Connect 配置'
         return '所有 Agent 请求已处理完毕，新请求到来时会震动提醒'
       }
@@ -574,25 +676,50 @@
 
     onInit() {
       this.conn = null
+      this.ageTimer = null
+      this.probeTimer = null
+      this.syncTimer = null
+      this.submitTimer = null
+      this.pendingOpId = null
       this.initInterconnect()
     },
 
     onShow() {
       this.nowMs = Date.now()
-      this.ageTimer = setInterval(() => {
-        this.nowMs = Date.now()
-      }, 30000)
+      if (!this.ageTimer) {
+        this.ageTimer = setInterval(() => {
+          this.nowMs = Date.now()
+        }, 30000)
+      }
       this.checkReadyAndSync()
     },
 
     onHide() {
-      clearInterval(this.ageTimer)
+      if (this.ageTimer) {
+        clearInterval(this.ageTimer)
+        this.ageTimer = null
+      }
       this.cancelConfirm()
     },
 
     onDestroy() {
-      clearInterval(this.ageTimer)
-      clearTimeout(this.probeTimer)
+      if (this.ageTimer) {
+        clearInterval(this.ageTimer)
+        this.ageTimer = null
+      }
+      if (this.probeTimer) {
+        clearTimeout(this.probeTimer)
+        this.probeTimer = null
+      }
+      if (this.syncTimer) {
+        clearTimeout(this.syncTimer)
+        this.syncTimer = null
+      }
+      if (this.submitTimer) {
+        clearTimeout(this.submitTimer)
+        this.submitTimer = null
+      }
+      this.pendingOpId = null
     },
 
     vibrateShort() {
@@ -612,9 +739,11 @@
       }
       this.conn.onclose = () => {
         this.connected = false
+        this.t3Online = false
       }
       this.conn.onerror = (err) => {
         this.connected = false
+        this.t3Online = false
         this.bannerText = '互联异常(' + (err && err.code ? err.code : '?') + ')'
       }
       this.conn.onmessage = (evt) => {
@@ -634,22 +763,36 @@
         },
         fail: () => {
           this.connected = false
+          this.t3Online = false
         }
       })
+    },
+
+    startSyncTimer() {
+      if (this.syncTimer) {
+        clearTimeout(this.syncTimer)
+        this.syncTimer = null
+      }
+      this.syncTimer = setTimeout(() => {
+        this.syncing = false
+        this.syncTimer = null
+      }, 3000)
     },
 
     requestSync() {
       if (!this.conn) return
       this.syncing = true
+      this.startSyncTimer()
       this.conn.send({
         data: buildSyncPayload(),
         success: () => {
           this.connected = true
-          setTimeout(() => {
-            this.syncing = false
-          }, 1200)
         },
         fail: (data, code) => {
+          if (this.syncTimer) {
+            clearTimeout(this.syncTimer)
+            this.syncTimer = null
+          }
           this.syncing = false
           this.connected = false
           this.bannerText = '同步失败(' + code + ')'
@@ -657,128 +800,247 @@
       })
     },
 
+    requestPage(page) {
+      if (!this.conn) return
+      this.syncing = true
+      this.startSyncTimer()
+      this.conn.send({
+        data: buildPagePayload(page),
+        success: () => {
+          this.connected = true
+        },
+        fail: (data, code) => {
+          if (this.syncTimer) {
+            clearTimeout(this.syncTimer)
+            this.syncTimer = null
+          }
+          this.syncing = false
+          this.bannerText = '翻页失败(' + code + ')'
+        }
+      })
+    },
+
     handleIncoming(raw) {
       var msg = safeParsePacket(raw)
-      if (!msg) return
+      if (!msg || msg.v !== PROTOCOL_VERSION) return
 
-      if (msg.t === 'ping' && typeof msg.n === 'number' && isFinite(msg.n)) {
-        this.conn.send({ data: { t: 'pong', n: msg.n, ts: Date.now(), app: 'com.t3band.approver' } })
-        this.probeText = '探针 PING #' + msg.n
-        this.vibrateShort()
-        clearTimeout(this.probeTimer)
-        this.probeTimer = setTimeout(() => { this.probeText = '' }, 2500)
-        return
-      }
-
-      if (msg.op === 'state') {
-        var prevLen = this.items.length
-        this.nowMs = Date.now()
-        this.syncing = false
-        this.connected = true
-        this.t3Online = Boolean(msg.ok)
-        if (msg.env) this.envLabel = msg.env
-        this.bannerText = msg.err || ''
-        this.items = Array.isArray(msg.items) ? msg.items : []
-        this.totalCount = typeof msg.total === 'number' ? msg.total : this.items.length
-        if (this.currentIndex >= this.items.length) {
-          this.currentIndex = Math.max(0, this.items.length - 1)
-        }
-        if (this.items.length > prevLen) {
-          this.vibrateShort()
-        }
-        return
-      }
-
-      if (msg.op === 'ack') {
-        this.submitting = false
-        if (msg.ok) {
-          this.vibrateShort()
-          this.bannerText = ''
-          this.items = this.items.filter(function (it) {
-            return it.id !== msg.id
-          })
-          this.totalCount = Math.max(0, this.totalCount - 1)
-          if (this.currentIndex >= this.items.length) {
-            this.currentIndex = Math.max(0, this.items.length - 1)
+      if (msg.t === 'ping') {
+        if (typeof msg.n === 'number' && isFinite(msg.n)) {
+          if (this.conn) {
+            this.conn.send({ data: buildPongPayload(msg.n, Date.now()) })
           }
-        } else {
-          this.bannerText = msg.msg || '提交失败，请重试'
+          this.probeText = '探针 PING #' + msg.n
+          this.vibrateShort()
+          if (this.probeTimer) {
+            clearTimeout(this.probeTimer)
+            this.probeTimer = null
+          }
+          this.probeTimer = setTimeout(() => {
+            this.probeText = ''
+            this.probeTimer = null
+          }, 2500)
         }
+        return
+      }
+
+      if (msg.t === 'state') {
+        this.handleState(msg)
+        return
+      }
+
+      if (msg.t === 'ack') {
+        this.handleAck(msg)
+      }
+    },
+
+    handleState(msg) {
+      var prevLen = this.items.length
+      this.nowMs = Date.now()
+      this.syncing = false
+      if (this.syncTimer) {
+        clearTimeout(this.syncTimer)
+        this.syncTimer = null
+      }
+      this.connected = true
+      this.t3Online = Boolean(msg.online)
+      if (msg.env) this.envLabel = msg.env
+      this.bannerText = msg.err || ''
+      this.items = Array.isArray(msg.items) ? msg.items : []
+      this.totalCount = typeof msg.total === 'number' ? msg.total : this.items.length
+      this.page = typeof msg.page === 'number' ? msg.page : 1
+      this.pageSize = typeof msg.pageSize === 'number' ? msg.pageSize : 3
+      this.hasMore = Boolean(msg.hasMore)
+      this.syncedAt = typeof msg.syncedAt === 'number' ? msg.syncedAt : 0
+      this.seq = typeof msg.seq === 'number' ? msg.seq : 0
+      if (this.currentIndex >= this.items.length) {
+        this.currentIndex = Math.max(0, this.items.length - 1)
+      }
+
+      // TOCTOU: while the confirmation dialog is open, cancel if the item
+      // disappeared or its immutable revision changed.
+      if (this.confirmVisible && this.confirmSnapshot) {
+        var found = false
+        for (var i = 0; i < this.items.length; i++) {
+          if (itemMatchesSnapshot(this.items[i], this.confirmSnapshot)) {
+            found = true
+            break
+          }
+        }
+        if (!found) {
+          this.cancelConfirm()
+          this.bannerText = '请求已变更，已取消确认'
+        }
+      }
+
+      if (this.items.length > prevLen && !this.confirmVisible) {
+        this.vibrateShort()
+      }
+    },
+
+    handleAck(msg) {
+      var pending = this.pendingOpId
+      if (!pending || msg.opId !== pending.opId || msg.id !== pending.id) return
+      if (this.submitTimer) {
+        clearTimeout(this.submitTimer)
+        this.submitTimer = null
+      }
+      this.submitting = false
+      this.pendingOpId = null
+      var status = msg.status
+      if (status === 'applied') {
+        this.vibrateShort()
+        this.bannerText = ''
+      } else if (status === 'already_resolved') {
+        this.bannerText = '该请求已被其他端处理'
+      } else if (status === 'expired') {
+        this.bannerText = '请求已过期，请刷新'
+      } else if (status === 'rejected') {
+        this.bannerText = msg.msg || '请在手机 T3 处理此请求'
+      } else {
+        this.bannerText = msg.msg || '提交失败，请重试'
       }
     },
 
     prevItem() {
-      if (!this.confirmVisible && this.currentIndex > 0) {
+      if (this.confirmVisible) return
+      if (this.currentIndex > 0) {
         this.currentIndex = this.currentIndex - 1
+        return
+      }
+      if (this.page > 1) {
+        this.requestPage(this.page - 1)
       }
     },
 
     nextItem() {
-      if (!this.confirmVisible && this.currentIndex < this.items.length - 1) {
+      if (this.confirmVisible) return
+      if (this.currentIndex < this.items.length - 1) {
         this.currentIndex = this.currentIndex + 1
+        return
+      }
+      if (this.hasMore) {
+        this.requestPage(this.page + 1)
       }
     },
 
     onTapAccept() {
       var item = this.currentItem
-      if (!item || this.submitting || this.confirmVisible || item.blocked) return
-      if (item.risk === 'high') {
-        this.confirmItem = item
-        this.confirmDecision = 'accept'
-        this.confirmMessage = '该操作被标记为高危（' + (item.riskNote || '请确认') + '），确定批准吗？'
-        this.confirmVisible = true
+      if (!item || this.submitting || this.confirmVisible) return
+      var acts = item.acts || []
+      if (acts.indexOf('accept') < 0) return
+      var now = this.nowMs || Date.now()
+      if (!this.t3Online) {
+        this.bannerText = '手机离线，暂不能批准'
         return
       }
-      this.submitDecision('accept')
-    },
-
-    onTapAcceptSession() {
-      var item = this.currentItem
-      if (!item || this.submitting || this.confirmVisible || item.blocked) return
-      this.confirmItem = item
-      this.confirmDecision = 'acceptForSession'
-      this.confirmMessage = '确定在本会话内自动放行同类操作吗？'
+      if (isStateStale(this.syncedAt, now, 60000)) {
+        this.bannerText = '状态已过期，请刷新后重试'
+        return
+      }
+      this.confirmSnapshot = {
+        id: item.id,
+        tid: item.tid,
+        rev: item.rev,
+        p: item.p,
+        risk: item.risk
+      }
+      this.confirmMessage = '批准「' + (item.p || item.title || '该请求') + '」？' + riskLabel(item)
       this.confirmVisible = true
     },
 
     cancelConfirm() {
       this.confirmVisible = false
-      this.confirmItem = null
-      this.confirmDecision = ''
+      this.confirmSnapshot = null
+      this.confirmMessage = ''
     },
 
     confirmSubmit() {
-      var decision = this.confirmDecision
-      var target = this.confirmItem
-      var item = this.currentItem
+      var snapshot = this.confirmSnapshot
       this.cancelConfirm()
-      if (!decision || !target) return
-      if (!item || item.id !== target.id || item.tid !== target.tid || item.blocked) {
-        this.bannerText = '待批请求已变更，请重新核对'
+      if (!snapshot) return
+      var item = null
+      for (var i = 0; i < this.items.length; i++) {
+        if (itemMatchesSnapshot(this.items[i], snapshot)) {
+          item = this.items[i]
+          break
+        }
+      }
+      if (!item) {
+        this.bannerText = '请求已变更，已取消确认'
         return
       }
-      this.submitDecision(decision)
+      var now = this.nowMs || Date.now()
+      if (!this.t3Online) {
+        this.bannerText = '手机离线，暂不能批准'
+        return
+      }
+      if (isStateStale(this.syncedAt, now, 60000)) {
+        this.bannerText = '状态已过期，请刷新后重试'
+        return
+      }
+      this.submitDecision('accept', item)
     },
 
-    submitDecision(decision) {
-      var item = this.currentItem
+    submitDecision(decision, explicitItem) {
+      var item = explicitItem || this.currentItem
       if (!item || !this.conn || this.submitting || this.confirmVisible) return
-      if (item.blocked && decision !== 'decline') return
+      var acts = item.acts || []
+      if (acts.indexOf(decision) < 0) return
+      if (decision === 'accept') {
+        var now = this.nowMs || Date.now()
+        if (!this.t3Online || isStateStale(this.syncedAt, now, 60000)) {
+          this.bannerText = !this.t3Online ? '手机离线，暂不能批准' : '状态已过期，请刷新后重试'
+          return
+        }
+      }
+      var opId = createOpId(Date.now(), Math.random())
+      var payload = buildDecidePayload(item, decision, opId)
+      if (!payload) return
       this.submitting = true
       this.bannerText = ''
-      this.conn.send({
-        data: buildDecidePayload(item, decision),
-        success: () => {
-          // Wait for ack from AstroBox plugin; unlock after timeout fallback
-          setTimeout(() => {
-            if (this.submitting) {
-              this.submitting = false
-              this.bannerText = '等待手机响应超时，请刷新'
-            }
-          }, 8000)
-        },
-        fail: (data, code) => {
+      this.pendingOpId = { id: item.id, tid: item.tid, rev: item.rev, opId: opId }
+      if (this.submitTimer) {
+        clearTimeout(this.submitTimer)
+        this.submitTimer = null
+      }
+      this.submitTimer = setTimeout(() => {
+        if (this.submitting) {
           this.submitting = false
+          this.pendingOpId = null
+          this.bannerText = '等待手机响应超时，请刷新'
+        }
+        this.submitTimer = null
+      }, 8000)
+      this.conn.send({
+        data: payload,
+        success: () => {},
+        fail: (data, code) => {
+          if (this.submitTimer) {
+            clearTimeout(this.submitTimer)
+            this.submitTimer = null
+          }
+          this.submitting = false
+          this.pendingOpId = null
           this.bannerText = '发送失败(' + code + ')'
         }
       })

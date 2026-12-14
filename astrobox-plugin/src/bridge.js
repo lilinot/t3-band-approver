@@ -1,8 +1,13 @@
 import {
   WATCH_APP_PACKAGE,
-  encodeDecisionAck,
-  encodeStateSync,
+  MAX_STATE_BYTES,
+  DEFAULT_PAGE_SIZE,
+  buildStatePacket,
+  buildAckPacket,
   parseWatchMessage,
+  compactKey,
+  computeItemRevision,
+  watchActsFor,
   truncateText,
 } from "../../shared/protocol.mjs";
 import { assessApprovalRisk } from "../../shared/safety.mjs";
@@ -14,7 +19,7 @@ const RECONNECT_TIMER_PAYLOAD = "t3_reconnect";
 
 /**
  * Coordinates:
- *   T3 Code WebSocket RPC <-> Risk Policy <-> AstroBox Interconnect & Focus Notification.
+ *   T3 Code WebSocket RPC <-> Fail-Closed Risk Policy <-> Protocol V2 <-> AstroBox.
  *
  * Host dependencies are injected so this exact bridge runs inside both:
  *   1. Android AstroBox API Level 4 WASI plugin
@@ -45,11 +50,14 @@ export class T3BandBridge {
       deviceAddr: "",
       watchPkg: WATCH_APP_PACKAGE,
       enableFocusNotification: true,
-      blockHighRiskOnWatch: true,
     };
 
     this.wsId = null;
     this.wsConnected = false;
+    this.firstSnapshotSeen = false;
+    this.syncedAt = 0;
+    this.seq = 0;
+    this.watchPage = 1;
     this.lastError = "";
     this.reconnectTimerId = null;
     this.reconnectAttempt = 0;
@@ -58,12 +66,17 @@ export class T3BandBridge {
     this.notifySequence = 1;
     this.lastNotifiedIds = "";
     this.logs = [];
+    this.pendingDecisions = new Map();
 
     this.t3 = new T3ApprovalClient({
       sendFrame: (jsonText) => this._sendWsFrame(jsonText),
       onApprovalsChanged: () => this._handleApprovalsUpdated(),
       onDecisionResult: (res) => this._handleDecisionResult(res),
       onProtocolFailure: (message) => this._handleConnectionFailure(message),
+      onSnapshotSeen: () => {
+        this.firstSnapshotSeen = true;
+        this.syncedAt = Date.now();
+      },
       onLog: (m) => this._log(m),
     });
   }
@@ -100,6 +113,14 @@ export class T3BandBridge {
     }
   }
 
+  _resetSyncState() {
+    this.firstSnapshotSeen = false;
+    this.syncedAt = 0;
+    this.seq = 0;
+    this.watchPage = 1;
+    this.pendingDecisions.clear();
+  }
+
   connect() {
     this.manualDisconnect = false;
     this._clearReconnectTimer();
@@ -120,6 +141,7 @@ export class T3BandBridge {
     }
 
     this._ensureWatchListener();
+    this._resetSyncState();
 
     try {
       const { wsUrl } = normalizeT3Endpoints(this.config.serverUrl);
@@ -157,6 +179,7 @@ export class T3BandBridge {
     this.t3.reset();
     this.wsConnected = false;
     this.lastError = "";
+    this._resetSyncState();
     this._clearNotification();
     this._log("已手动断开 T3 连接");
     this.pushStateToWatch();
@@ -188,6 +211,7 @@ export class T3BandBridge {
     this.t3.reset();
     this.wsConnected = false;
     this.lastError = message;
+    this._resetSyncState();
     if (this.lastNotifiedIds) this._clearNotification();
     this._log(`T3 连接失败: ${message}`);
     this.pushStateToWatch();
@@ -231,7 +255,7 @@ export class T3BandBridge {
 
   /**
    * Handle `interconnect-message` emitted from Xiaomi Smart Band 10 Pro QuickApp.
-   * @param {string} rawPayload
+   * @param {string|object} rawPayload
    */
   handleWatchMessage(rawPayload) {
     let dataField = rawPayload;
@@ -241,7 +265,13 @@ export class T3BandBridge {
         if (wrapper && typeof wrapper === "object" && "payloadText" in wrapper) {
           if (wrapper.addr !== this.config.deviceAddr || wrapper.pkgName !== this.config.watchPkg) return;
           dataField = wrapper.payloadText;
-        } else if (wrapper && typeof wrapper === "object" && "data" in wrapper && !("op" in wrapper)) {
+        } else if (
+          wrapper &&
+          typeof wrapper === "object" &&
+          "data" in wrapper &&
+          !("v" in wrapper) &&
+          !("t" in wrapper)
+        ) {
           if (wrapper.addr && wrapper.addr !== this.config.deviceAddr) return;
           dataField = wrapper.data;
         }
@@ -250,20 +280,36 @@ export class T3BandBridge {
       }
     }
 
-    const msg = parseWatchMessage(dataField);
-    if (!msg) return;
+    const parsed = parseWatchMessage(dataField);
+    if (!parsed.ok) {
+      if (parsed.error !== "invalid_json") this._log(`忽略手环消息: ${parsed.error}`);
+      return;
+    }
 
-    if (msg.op === "sync" || msg.op === "ping") {
+    if (parsed.type === "sync") {
+      this.watchPage = 1;
       if (!this.wsConnected && !this.manualDisconnect && this.config.serverUrl && this.config.accessToken) {
         this.connect();
       } else {
-        this.pushStateToWatch();
+        this.pushStateToWatch(undefined, 1);
       }
       return;
     }
 
-    if (msg.op === "decide") {
-      this._handleWatchDecision(msg);
+    if (parsed.type === "page") {
+      this.watchPage = parsed.page;
+      this.pushStateToWatch(undefined, parsed.page);
+      return;
+    }
+
+    if (parsed.type === "ping") {
+      // The band answers `ping` with `pong`; a phone-side probe just refreshes state.
+      this.pushStateToWatch();
+      return;
+    }
+
+    if (parsed.type === "decide") {
+      this._handleWatchDecision(parsed);
     }
   }
 
@@ -276,115 +322,155 @@ export class T3BandBridge {
   }
 
   /**
-   * Return current pending items enriched with risk classification.
+   * Return current pending items enriched with the fail-closed risk policy.
    */
   getEnrichedApprovals() {
-    const rawItems = this.t3.getPendingApprovals();
-    return rawItems.map((item) => {
-      if (!item.userOnly && !item.detailReady) {
-        return { ...item, risk: "high", riskNote: "尚未取得审批详情，请在 T3 核对", blocked: true };
-      }
-      const safety = assessApprovalRisk(item, {
-        blockHighRiskOnWatch: this.config.blockHighRiskOnWatch,
-      });
-      return {
-        ...item,
-        ...safety,
-      };
-    });
+    return this.t3.getPendingApprovals().map((item) => ({
+      ...item,
+      ...assessApprovalRisk(item),
+    }));
   }
 
-  _handleWatchDecision({ requestId, threadId, decision }) {
-    if (!this.wsConnected) {
+  _findTarget(compactId, compactTid) {
+    return this.getEnrichedApprovals().find(
+      (it) => compactKey(it.requestId) === compactId && compactKey(it.threadId) === compactTid,
+    );
+  }
+
+  _handleWatchDecision({ requestId, threadId, rev, decision, opId }) {
+    if (!this.wsConnected || !this.firstSnapshotSeen) {
       this._sendAckToWatch({
-        requestId,
-        ok: false,
-        decision,
-        message: "T3 未连接",
+        id: requestId,
+        rev,
+        opId,
+        status: "failed",
+        msg: "T3 未连接",
       });
       return;
     }
 
-    const target = this.getEnrichedApprovals().find(
-      (it) => it.requestId === requestId && it.threadId === threadId,
-    );
-
+    const target = this._findTarget(requestId, threadId);
     if (!target) {
       this._sendAckToWatch({
-        requestId,
-        ok: true,
-        decision,
-        message: "该请求已被其他端处理",
+        id: requestId,
+        rev,
+        opId,
+        status: "expired",
+        msg: "该请求已不存在",
       });
       this.pushStateToWatch();
       return;
     }
 
-    if (target.userOnly || (target.options?.length && !target.options.some((option) => option.decision === decision))) {
-      this._sendAckToWatch({ requestId, ok: false, decision, message: "请在手机或电脑 T3 处理此请求" });
+    const expectedRev = computeItemRevision(target);
+    if (rev !== expectedRev) {
+      this._log(`拒绝过期手环决策: rev 不匹配 (${requestId})`);
+      this._sendAckToWatch({
+        id: requestId,
+        rev: expectedRev,
+        opId,
+        status: "expired",
+        msg: "请求已变更，请刷新后重试",
+      });
+      this.pushStateToWatch();
       return;
     }
 
-    if (target.blocked && decision !== "decline" && decision !== "cancel") {
-      this._log(`已拦截手环端高危批准: ${target.riskNote} (${target.requestId})`);
+    const acts = watchActsFor(target);
+    if (!acts.includes(decision)) {
+      this._log(`已拒绝手环端非法决策 [${decision}] (${target.requestId})`);
       this._sendAckToWatch({
-        requestId,
-        ok: false,
-        decision,
-        message: "高危操作请在手机 T3 确认",
+        id: requestId,
+        rev,
+        opId,
+        status: "rejected",
+        msg: target.userOnly ? "请在手机 T3 处理此请求" : "该请求仅支持手机批准",
       });
       return;
     }
 
     this._log(`收到手环批阅 [${decision}] -> ${truncateText(target.prompt, 36)}`);
-    this.t3.respond({
-      threadId,
-      requestId,
+    this.pendingDecisions.set(opId, {
+      requestId: target.requestId,
+      threadId: target.threadId,
+      rev,
       decision,
+      compactId: requestId,
+    });
+    this.t3.respond({
+      threadId: target.threadId,
+      requestId: target.requestId,
+      decision,
+      opId,
     });
   }
 
   _handleApprovalsUpdated() {
     const items = this.getEnrichedApprovals();
+    this.syncedAt = Date.now();
     this.pushStateToWatch(items);
     this._syncNotification(items);
     this.host.onStateChange?.();
   }
 
   _handleDecisionResult(result) {
+    const pending = result.opId ? this.pendingDecisions.get(result.opId) : null;
+    if (pending) this.pendingDecisions.delete(result.opId);
+
+    const compactId = pending ? pending.compactId : compactKey(result.requestId);
+    const rev = pending ? pending.rev : "";
+    let status;
+    if (result.ok) {
+      status = "applied";
+    } else if (/no pending|already|not found|resolved|不存在|已处理|已失效/i.test(result.message || "")) {
+      status = "already_resolved";
+    } else {
+      status = "failed";
+    }
+
     this._log(
       result.ok
         ? `审批已生效 (${result.decision}): ${result.requestId}`
         : `审批提交失败: ${result.message}`,
     );
-    this._sendAckToWatch(result);
-    this.host.onStateChange?.();
+    this._sendAckToWatch({
+      id: compactId,
+      rev,
+      opId: result.opId || "",
+      status,
+      msg: result.message || "",
+    });
+    this._handleApprovalsUpdated();
   }
 
-  pushStateToWatch(precomputedItems) {
+  pushStateToWatch(precomputedItems, page) {
     if (!this.config.deviceAddr) return;
     const items = precomputedItems ?? this.getEnrichedApprovals();
-    const payload = encodeStateSync({
-      connected: this.wsConnected,
-      envLabel: this.config.envLabel,
-      error: this.lastError,
+    const targetPage = typeof page === "number" ? page : this.watchPage;
+    this.watchPage = targetPage;
+    const packet = buildStatePacket({
+      online: this.wsConnected && this.firstSnapshotSeen,
+      syncedAt: this.syncedAt,
+      seq: this.seq++,
       items,
+      page: targetPage,
+      pageSize: DEFAULT_PAGE_SIZE,
+      maxBytes: MAX_STATE_BYTES,
+      env: this.config.envLabel,
+      err: this.lastError,
     });
     try {
-      this.host.sendToWatch(this.config.deviceAddr, this.config.watchPkg, payload);
+      this.host.sendToWatch(this.config.deviceAddr, this.config.watchPkg, JSON.stringify(packet));
     } catch (err) {
       this._log(`推送手环状态失败: ${err?.message || err}`);
     }
   }
 
-  _sendAckToWatch(ack) {
+  _sendAckToWatch({ id, rev, opId, status, msg }) {
     if (!this.config.deviceAddr) return;
     try {
-      this.host.sendToWatch(
-        this.config.deviceAddr,
-        this.config.watchPkg,
-        encodeDecisionAck(ack),
-      );
+      const packet = buildAckPacket({ id, rev, opId, status, msg });
+      this.host.sendToWatch(this.config.deviceAddr, this.config.watchPkg, JSON.stringify(packet));
     } catch (err) {
       this._log(`推送手环回执失败: ${err?.message || err}`);
     }
