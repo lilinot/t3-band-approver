@@ -227,3 +227,39 @@ test("watchActsFor never offers accept unless the request is allow-listed", () =
   assert.deepEqual(watchActsFor({ allowWatchApprove: true, userOnly: true }), []);
   assert.deepEqual(watchActsFor({}), ["decline"]);
 });
+
+test("request kind is capped to 24 characters in the compact packet", () => {
+  const longKind = "k".repeat(40);
+  const compact = compactApprovalItem({
+    id: "r1",
+    tid: "t1",
+    requestKind: longKind,
+    prompt: "x",
+    allowWatchApprove: true,
+  });
+  assert.equal(compact.k.length, 24);
+  assert.equal(compact.k, "k".repeat(23) + "…");
+  // The revision still keys off the full raw kind, not the truncated display.
+  assert.notEqual(
+    computeItemRevision({ id: "r1", tid: "t1", requestKind: longKind, prompt: "x" }),
+    computeItemRevision({ id: "r1", tid: "t1", requestKind: `${longKind}z`, prompt: "x" }),
+  );
+});
+
+test("budget collapse yields an empty-acts placeholder and still reports hasMore", () => {
+  const items = Array.from({ length: 5 }, (_, index) => ({
+    id: `r${index}`,
+    tid: `t${index}`,
+    requestKind: "command",
+    prompt: "x".repeat(400),
+    risk: "low",
+    allowWatchApprove: true,
+    ts: 1800000000000 + index,
+  }));
+  const packet = buildStatePacket({ items, page: 1, pageSize: 3, maxBytes: 300 });
+  assert.equal(packet.items.length, 1);
+  assert.deepEqual(packet.items[0].acts, []);
+  assert.equal(packet.items[0].trunc, true);
+  assert.equal(packet.hasMore, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 300);
+});

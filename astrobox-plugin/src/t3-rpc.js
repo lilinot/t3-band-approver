@@ -130,6 +130,10 @@ export function buildEffectRpcRequest(id, tag, payload) {
 /**
  * Extract the richest approval detail for `requestId` from a thread projection object.
  */
+function requestKey(threadId, requestId) {
+  return `${threadId}\u0000${requestId}`;
+}
+
 export function extractApprovalDetail(projection, requestId) {
   if (!projection || typeof projection !== "object") return null;
 
@@ -152,6 +156,7 @@ export function extractApprovalDetail(projection, requestId) {
           requestKind: item.requestKind || "permission",
           prompt: item.prompt || "",
           reason: item.reason || "",
+          userOnly: item.userOnly === true,
           pushHooks: item.pushHooks,
           options: item.options,
         };
@@ -181,8 +186,11 @@ export class T3ApprovalClient {
     this.shellSubId = null;
     this.pendingRpcMeta = new Map(); // rpcId -> { kind, threadId?, requestId?, decision? }
     this.threads = new Map(); // threadId -> { threadId, title, pendingRuntimeRequest }
-    this.details = new Map(); // requestId -> detail from getThreadProjection
-    this.inFlightProjectionThreads = new Map();
+    // All detail / in-flight caches use a (threadId, requestId) composite key so
+    // two threads that happen to reuse the same requestId never collide.
+    this.details = new Map(); // `${threadId}\0${requestId}` -> detail
+    this.inFlightProjectionThreads = new Map(); // `${threadId}\0${requestId}` -> requestId
+    this.pendingCreatedAtFallback = new Map(); // composite key -> stable ms
   }
 
   reset() {
@@ -191,6 +199,7 @@ export class T3ApprovalClient {
     this.threads.clear();
     this.details.clear();
     this.inFlightProjectionThreads.clear();
+    this.pendingCreatedAtFallback.clear();
   }
 
   /**
@@ -259,6 +268,7 @@ export class T3ApprovalClient {
 
     if (tag === "Ping") {
       this.hooks.sendFrame(JSON.stringify({ _tag: "Pong" }));
+      this.hooks.onServerActivity?.();
       return;
     }
 
@@ -298,14 +308,16 @@ export class T3ApprovalClient {
       }
 
       if (meta.kind === "getThreadProjection") {
-        if (this.inFlightProjectionThreads.get(meta.threadId) === meta.requestId) {
-          this.inFlightProjectionThreads.delete(meta.threadId);
+        const projectionKey = requestKey(meta.threadId, meta.requestId);
+        if (this.inFlightProjectionThreads.get(projectionKey) === meta.requestId) {
+          this.inFlightProjectionThreads.delete(projectionKey);
         }
         if (this.threads.get(meta.threadId)?.pendingRuntimeRequest?.id !== meta.requestId) return;
         if (isSuccess && exit.value) {
           const detail = extractApprovalDetail(exit.value, meta.requestId);
           if (detail) {
-            this.details.set(meta.requestId, detail);
+            this.details.set(projectionKey, detail);
+            this.hooks.onServerActivity?.();
             this._emitApprovals();
           }
         } else {
@@ -316,7 +328,7 @@ export class T3ApprovalClient {
 
       if (meta.kind === "dispatchCommand") {
         if (isSuccess) {
-          this.details.delete(meta.requestId);
+          this.details.delete(requestKey(meta.threadId, meta.requestId));
           const thread = this.threads.get(meta.threadId);
           if (thread && thread.pendingRuntimeRequest?.id === meta.requestId) {
             thread.pendingRuntimeRequest = null;
@@ -374,6 +386,7 @@ export class T3ApprovalClient {
 
     if (item.kind === "thread.updated" && item.thread) {
       this._upsertThread(item.thread);
+      this.hooks.onServerActivity?.();
       return true;
     }
 
@@ -386,18 +399,42 @@ export class T3ApprovalClient {
 
   _removeThread(threadId) {
     const pendingId = this.threads.get(threadId)?.pendingRuntimeRequest?.id;
-    if (pendingId) this.details.delete(pendingId);
-    this.inFlightProjectionThreads.delete(threadId);
+    if (pendingId) {
+      const key = requestKey(threadId, pendingId);
+      this.details.delete(key);
+      this.inFlightProjectionThreads.delete(key);
+      this.pendingCreatedAtFallback.delete(key);
+    }
     return this.threads.delete(threadId);
   }
 
   _upsertThread(thread) {
     if (!thread?.id) return;
     const prev = this.threads.get(thread.id);
-    const pending = thread.pendingRuntimeRequest || null;
+    let pending = thread.pendingRuntimeRequest || null;
+
+    // A missing/invalid createdAt must resolve to one stable timestamp,
+    // otherwise the derived revision would drift on every re-read.
+    if (pending && pending.id) {
+      const key = requestKey(thread.id, pending.id);
+      const parsed = pending.createdAt ? Date.parse(pending.createdAt) : NaN;
+      if (Number.isFinite(parsed)) {
+        pending = { ...pending, createdAtMs: parsed };
+        this.pendingCreatedAtFallback.delete(key);
+      } else {
+        let fallback = this.pendingCreatedAtFallback.get(key);
+        if (!Number.isFinite(fallback)) {
+          fallback = Date.now();
+          this.pendingCreatedAtFallback.set(key, fallback);
+        }
+        pending = { ...pending, createdAtMs: fallback };
+      }
+    }
 
     if (prev?.pendingRuntimeRequest?.id && prev.pendingRuntimeRequest.id !== pending?.id) {
-      this.details.delete(prev.pendingRuntimeRequest.id);
+      const oldKey = requestKey(thread.id, prev.pendingRuntimeRequest.id);
+      this.details.delete(oldKey);
+      this.pendingCreatedAtFallback.delete(oldKey);
     }
 
     this.threads.set(thread.id, {
@@ -409,15 +446,15 @@ export class T3ApprovalClient {
     if (
       pending &&
       pending.id &&
-      !this.details.has(pending.id) &&
-      this.inFlightProjectionThreads.get(thread.id) !== pending.id
+      !this.details.has(requestKey(thread.id, pending.id)) &&
+      this.inFlightProjectionThreads.get(requestKey(thread.id, pending.id)) !== pending.id
     ) {
       this._fetchThreadProjection(thread.id, pending.id);
     }
   }
 
   _fetchThreadProjection(threadId, requestId) {
-    this.inFlightProjectionThreads.set(threadId, requestId);
+    this.inFlightProjectionThreads.set(requestKey(threadId, requestId), requestId);
     const id = String(this.nextRpcId++);
     this.pendingRpcMeta.set(id, {
       kind: "getThreadProjection",
@@ -437,8 +474,12 @@ export class T3ApprovalClient {
     for (const thread of this.threads.values()) {
       const pending = thread.pendingRuntimeRequest;
       if (!pending || !pending.id) continue;
-      const detail = this.details.get(pending.id);
-      const createdAtMs = pending.createdAt ? Date.parse(pending.createdAt) : Date.now();
+      const detail = this.details.get(requestKey(thread.threadId, pending.id));
+      const createdAtMs = Number.isFinite(pending.createdAtMs)
+        ? pending.createdAtMs
+        : pending.createdAt
+          ? Date.parse(pending.createdAt)
+          : 0;
       result.push({
         requestId: pending.id,
         threadId: thread.threadId,
@@ -453,8 +494,8 @@ export class T3ApprovalClient {
         pushHooks: detail?.pushHooks,
         options: detail?.options,
         detailReady: Boolean(detail),
-        userOnly: Boolean(pending.userOnly) || pending.kind === "user_input",
-        createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+        userOnly: Boolean(pending.userOnly || detail?.userOnly || pending.kind === "user_input"),
+        createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
       });
     }
     result.sort((a, b) => a.createdAtMs - b.createdAtMs);

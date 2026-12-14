@@ -55,6 +55,8 @@ object SafetyPolicy {
         "destructive_command" to "高危破坏性命令",
         "whitelisted_read_only" to "只读白名单命令",
         "non_command_kind" to "非只读命令需手机处理",
+        "unsafe_character" to "包含控制符或特殊展开字符",
+        "path_command" to "禁止使用带路径前缀的可执行文件",
     )
 
     // JavaScript's \s is Unicode-aware. Java's default \s is ASCII-only, so the
@@ -63,7 +65,11 @@ object SafetyPolicy {
         "\\t\\n\\x0B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF"
     private const val WS_CLASS = "[$WS]"
 
-    private val SHELL_METACHAR_RE = Regex("[;|&<>`]|\\$\\(|[\\r\\n\\t]")
+    private val SHELL_METACHAR_RE = Regex("[;|&<>`\\$]|[\\r\\n\\t]")
+
+    private val CONTROL_CHAR_RE = Regex("[\\u0000-\\u001F\\u007F-\\u009F]")
+    private val BIDI_CONTROL_RE = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+    private val SHELL_SPECIAL_RE = Regex("[(){}%*?~]")
 
     private data class CodeRule(val regex: Regex, val code: String)
     private data class RiskRule(val regex: Regex, val risk: String, val code: String)
@@ -249,55 +255,170 @@ object SafetyPolicy {
         return base.replace(Regex("\\.(?:exe|cmd|bat)\\z", RegexOption.IGNORE_CASE), "")
     }
 
-    private fun hasUnsafeGitOutputFlag(args: List<String>): Boolean =
-        args.any { Regex("^--output(?:=|\\z)", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+    private val GIT_STATUS_FLAGS = setOf(
+        "-s", "--short", "-b", "--branch", "--porcelain",
+        "-u", "--untracked-files", "--ignored",
+    )
+    private val GIT_DIFF_FLAGS = setOf(
+        "--stat", "--name-only", "--name-status", "--cached",
+        "--staged", "--shortstat", "--numstat",
+    )
+    private val GIT_LOG_FLAGS = setOf("--oneline", "--stat", "--graph", "--decorate")
+    private val GIT_BRANCH_FLAGS = setOf(
+        "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv",
+        "--show-current", "--merged", "--no-merged",
+    )
+    private val GIT_SHOW_FLAGS = setOf("--stat", "--name-only", "--name-status", "--oneline")
+    private val GIT_REV_PARSE_FLAGS = setOf(
+        "--abbrev-ref", "--short", "--show-toplevel", "--is-inside-work-tree", "HEAD",
+    )
+    private val LS_FLAGS = setOf("-l", "-a", "-la", "-al", "-h")
+    private val DIGITS_RE = Regex("^\\d+\\z")
+    private val SHORT_COUNT_RE = Regex("^-\\d+\\z")
+    private val MAX_COUNT_RE = Regex("^--max-count=\\d+\\z")
+
+    private fun isSafePathToken(token: String): Boolean {
+        if (token.isEmpty()) return false
+        if (token.startsWith("-")) return false
+        return !SENSITIVE_PATH_RE.containsMatchIn(token)
+    }
+
+    private fun gitStatusAllowed(args: List<String>): Boolean {
+        for (arg in args) {
+            if (arg in GIT_STATUS_FLAGS) continue
+            if (!arg.startsWith("-") && isSafePathToken(arg)) continue
+            return false
+        }
+        return true
+    }
+
+    private fun gitDiffAllowed(args: List<String>): Boolean {
+        for (arg in args) {
+            if (arg in GIT_DIFF_FLAGS) continue
+            if (!arg.startsWith("-") && isSafePathToken(arg)) continue
+            return false
+        }
+        return true
+    }
+
+    private fun gitLogAllowed(args: List<String>): Boolean {
+        var index = 0
+        while (index < args.size) {
+            val arg = args[index]
+            if (arg == "-n") {
+                if (index + 1 >= args.size || !DIGITS_RE.matches(args[index + 1])) return false
+                index += 2
+                continue
+            }
+            if (SHORT_COUNT_RE.matches(arg) || MAX_COUNT_RE.matches(arg)) {
+                index += 1
+                continue
+            }
+            if (arg in GIT_LOG_FLAGS) {
+                index += 1
+                continue
+            }
+            if (!arg.startsWith("-") && isSafePathToken(arg)) {
+                index += 1
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun gitBranchAllowed(args: List<String>): Boolean =
+        // `git branch review-demo` creates a branch. Positional args are never allowed.
+        args.all { it in GIT_BRANCH_FLAGS }
+
+    private fun gitShowAllowed(args: List<String>): Boolean {
+        var refs = 0
+        for (arg in args) {
+            if (arg in GIT_SHOW_FLAGS) continue
+            if (arg.startsWith("-")) return false
+            if (!isSafePathToken(arg)) return false
+            refs += 1
+            if (refs > 1) return false
+        }
+        return true
+    }
+
+    private fun gitRevParseAllowed(args: List<String>): Boolean =
+        args.isNotEmpty() && args.all { it in GIT_REV_PARSE_FLAGS }
+
+    private fun ghAllowed(rest: List<String>): Boolean {
+        if (rest.size == 1 && rest[0] == "status") return true
+        if (rest.firstOrNull() != "run") return false
+        if (rest.getOrNull(1) == "list") {
+            var index = 2
+            while (index < rest.size) {
+                val arg = rest[index]
+                if ((arg == "--limit" || arg == "-L") &&
+                    index + 1 < rest.size && DIGITS_RE.matches(rest[index + 1])
+                ) {
+                    index += 2
+                    continue
+                }
+                return false
+            }
+            return true
+        }
+        if (rest.getOrNull(1) == "view") {
+            return rest.size == 3 && DIGITS_RE.matches(rest[2])
+        }
+        return false
+    }
+
+    private fun lsAllowed(args: List<String>): Boolean {
+        for (arg in args) {
+            if (arg in LS_FLAGS) continue
+            if (!arg.startsWith("-") && isSafePathToken(arg)) continue
+            return false
+        }
+        return true
+    }
 
     private fun isWhitelistedCommand(args: List<String>): Boolean {
         if (args.isEmpty()) return false
-        val program = programName(args[0])
+        val rawProgram = args[0]
+        if (rawProgram.contains('/') || rawProgram.contains('\\')) return false
+        val program = programName(rawProgram)
         val rest = args.drop(1)
 
         if (program == "git") {
             val sub = (rest.firstOrNull() ?: "").lowercase()
             val subArgs = rest.drop(1)
-            if (sub in setOf("status", "diff", "log", "show", "rev-parse")) {
-                return !hasUnsafeGitOutputFlag(subArgs)
+            return when (sub) {
+                "status" -> gitStatusAllowed(subArgs)
+                "diff" -> gitDiffAllowed(subArgs)
+                "log" -> gitLogAllowed(subArgs)
+                "branch" -> gitBranchAllowed(subArgs)
+                "show" -> gitShowAllowed(subArgs)
+                "rev-parse" -> gitRevParseAllowed(subArgs)
+                "remote" -> subArgs.isEmpty() ||
+                    (subArgs.size == 1 && Regex("^(?:-v|--verbose)\\z", RegexOption.IGNORE_CASE).matches(subArgs[0]))
+                else -> false
             }
-            if (sub == "branch") {
-                val destructive = subArgs.any { arg ->
-                    Regex("^-[a-zA-Z]*[dDmMf][a-zA-Z]*\\z").matches(arg) ||
-                        Regex("^--(?:delete|move|force)\\z", RegexOption.IGNORE_CASE).matches(arg)
-                }
-                return !destructive && !hasUnsafeGitOutputFlag(subArgs)
-            }
-            if (sub == "remote") {
-                return subArgs.size == 1 && Regex("^(?:-v|--verbose)\\z", RegexOption.IGNORE_CASE).matches(subArgs[0])
-            }
-            return false
         }
 
         if (program == "node") {
-            return rest.firstOrNull() == "--test" ||
-                (rest.size == 1 && (rest[0] == "-v" || rest[0] == "--version"))
+            return rest.size == 1 && (rest[0] == "-v" || rest[0] == "--version")
         }
 
-        if (program == "npm") {
-            return (rest.size == 1 && rest[0] == "test") ||
-                (rest.size == 2 && rest[0] == "run" && rest[1] == "test")
+        if (program == "gh") return ghAllowed(rest)
+        if (program == "pwd" || program == "whoami") return rest.isEmpty()
+        if (program == "ls" || program == "dir") return lsAllowed(rest)
+        return false
+    }
+
+    private fun detectHardReject(rawPrompt: String, rawHaystack: String, args: List<String>): String? {
+        if (CONTROL_CHAR_RE.containsMatchIn(rawHaystack) || BIDI_CONTROL_RE.containsMatchIn(rawHaystack)) {
+            return "unsafe_character"
         }
-
-        if (program == "pnpm") return rest.size == 1 && rest[0] == "test"
-        if (program == "pytest") return true
-        if (program == "cargo") return rest.isNotEmpty() && (rest[0] == "test" || rest[0] == "check")
-        if (program == "go") return rest.isNotEmpty() && rest[0] == "test"
-
-        if (program == "gh") {
-            if (rest.size == 1 && rest[0] == "status") return true
-            if (rest.size >= 2 && rest[0] == "run" && (rest[1] == "list" || rest[1] == "view")) return true
-            return false
-        }
-
-        return program in setOf("ls", "dir", "pwd", "whoami", "echo")
+        if (SHELL_SPECIAL_RE.containsMatchIn(rawPrompt)) return "unsafe_character"
+        val program = args.firstOrNull() ?: ""
+        if (program.contains('/') || program.contains('\\')) return "path_command"
+        return null
     }
 
     private fun detectDangerousFeatures(haystack: String): List<String> {
@@ -370,6 +491,11 @@ object SafetyPolicy {
         val tokenized = tokenizeCommand(prompt)
         if (!tokenized.ok) {
             return result("high", false, listOf(tokenized.code ?: "empty_command"), false)
+        }
+
+        val hardReject = detectHardReject(rawPrompt, rawHaystack, tokenized.args)
+        if (hardReject != null) {
+            return result("high", false, listOf(hardReject), false)
         }
 
         if (isWhitelistedCommand(tokenized.args)) {

@@ -15,6 +15,8 @@ import org.json.JSONObject
 import java.net.URI
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -60,6 +62,10 @@ class T3RpcClient(
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
+                // A pairing exchange must never be redirected to a different
+                // host: that would leak the one-time code to a third party.
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .build()
         }
 
@@ -83,6 +89,24 @@ class T3RpcClient(
                 throw SecurityException("仅支持 http(s)/ws(s) 协议，拒绝 $scheme")
             }
 
+            // Validate credentials/query/fragment on the RAW input before we strip
+            // the trailing `/ws?...` suffix. Otherwise a URL like
+            // `https://host/ws?x=1` would hide its query from the checks below.
+            val rawUri = try {
+                URI(trimmed)
+            } catch (error: Exception) {
+                throw IllegalArgumentException("T3 地址格式无效: ${error.message}")
+            }
+            if (!rawUri.userInfo.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含用户名/密码凭据")
+            }
+            if (!rawUri.rawQuery.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含查询参数")
+            }
+            if (!rawUri.rawFragment.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含片段")
+            }
+
             var httpBase = trimmed
                 .replace(Regex("/+$"), "")
                 .replace(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
@@ -94,12 +118,28 @@ class T3RpcClient(
             } catch (error: Exception) {
                 throw IllegalArgumentException("T3 地址格式无效: ${error.message}")
             }
+            if (!uri.userInfo.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含用户名/密码凭据")
+            }
+            if (!uri.rawQuery.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含查询参数")
+            }
+            if (!uri.rawFragment.isNullOrEmpty()) {
+                throw SecurityException("T3 地址不得包含片段")
+            }
             val host = uri.host?.lowercase()
                 ?: throw IllegalArgumentException("T3 地址缺少主机名")
             val loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
             val isPlainHttp = httpBase.startsWith("http://", ignoreCase = true)
-            if (isPlainHttp && !loopback && !allowInsecureLanHttp) {
-                throw SecurityException("拒绝非 loopback 的明文 HTTP；请改用 HTTPS，或显式勾选允许局域网明文 HTTP")
+            if (isPlainHttp && !loopback) {
+                if (!allowInsecureLanHttp) {
+                    throw SecurityException("拒绝非 loopback 的明文 HTTP；请改用 HTTPS，或显式勾选允许局域网明文 HTTP")
+                }
+                // Even with the LAN opt-in, plaintext is limited to RFC1918 and
+                // Tailscale CGNAT IPv4 literals. Public hosts must use HTTPS.
+                if (!isPrivateLanIpv4(host)) {
+                    throw SecurityException("拒绝明文 HTTP：仅允许 loopback 或内网/Tailscale IPv4 字面量")
+                }
             }
 
             val wsBase = httpBase
@@ -107,6 +147,23 @@ class T3RpcClient(
                 .replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
             val wsUrl = "$wsBase/ws?orchestrationProtocol=$T3_ORCHESTRATION_PROTOCOL_VERSION"
             return T3Endpoints(httpBase, wsUrl)
+        }
+
+        private fun isPrivateLanIpv4(host: String): Boolean {
+            val parts = host.split(".")
+            if (parts.size != 4) return false
+            val octets = parts.map { part ->
+                part.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            }
+            val a = octets[0]
+            val b = octets[1]
+            return when {
+                a == 10 -> true
+                a == 172 && b in 16..31 -> true
+                a == 192 && b == 168 -> true
+                a == 100 && b in 64..127 -> true
+                else -> false
+            }
         }
 
         /**
@@ -200,6 +257,17 @@ class T3RpcClient(
 
     private data class CommandRecord(val commandId: String, val sentAt: Long)
 
+    private data class DispatchCallback(
+        val key: String,
+        val requestKey: String,
+        val commandId: String,
+        val threadId: String,
+        val requestId: String,
+        val decision: String,
+        val opId: String,
+        val callback: (DecisionOutcome) -> Unit,
+    )
+
     var state: T3ConnectionState = T3ConnectionState.DISCONNECTED
         private set(value) {
             field = value
@@ -211,8 +279,13 @@ class T3RpcClient(
 
     var onStateChanged: ((T3ConnectionState) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
-    var onApprovalsChanged: (() -> Unit)? = null
     var onDecisionResult: ((DecisionResult) -> Unit)? = null
+
+    // Multi-subscriber change listeners: attaching the coordinator must never
+    // clobber the runtime's UI listener (and vice versa).
+    private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    private val lock = Any()
 
     private var transport: RpcTransport? = null
     private var reconnectJob: Job? = null
@@ -225,18 +298,28 @@ class T3RpcClient(
     private var snapshotSeen = false
     private var syncedAt = 0L
 
+    // Monotonic generation: late callbacks from a replaced transport are ignored.
+    private var connectionGeneration = 0L
+
     private val threads = LinkedHashMap<String, ThreadState>()
     private val details = HashMap<String, ApprovalDetail>()
     private val pendingRpcMeta = HashMap<String, RpcMeta>()
     private val inFlightProjection = HashMap<String, String>()
     private val projectionAttempts = HashMap<String, Int>()
-    private val commandKeys = HashMap<String, CommandRecord>()
+    private val appliedCommands = HashMap<String, CommandRecord>()
     private val inFlightRequests = HashMap<String, Long>()
+    private val dispatchCallbacks = HashMap<String, DispatchCallback>()
+    private val dispatchTimeouts = HashMap<String, Job>()
 
-    override fun isOnlineSynced(): Boolean = state == T3ConnectionState.ONLINE_SYNCED
+    override fun isOnlineSynced(): Boolean =
+        synchronized(lock) { state == T3ConnectionState.ONLINE_SYNCED }
 
-    override fun setChangeListener(listener: (() -> Unit)?) {
-        onApprovalsChanged = listener
+    override fun addChangeListener(listener: () -> Unit) {
+        changeListeners.addIfAbsent(listener)
+    }
+
+    override fun removeChangeListener(listener: () -> Unit) {
+        changeListeners.remove(listener)
     }
 
     override fun setDecisionListener(listener: ((DecisionResult) -> Unit)?) {
@@ -262,66 +345,97 @@ class T3RpcClient(
             return false
         }
 
-        manualDisconnect = false
-        serverUrl = url
-        accessToken = bearer
-        this.allowInsecureLanHttp = allowInsecureLanHttp
-        reconnectJob?.cancel()
-        reconnectJob = null
-        closeTransport()
-        resetProtocolState(clearThreads = true)
-        return openTransport(endpoints)
+        synchronized(lock) {
+            manualDisconnect = false
+            serverUrl = url
+            accessToken = bearer
+            this.allowInsecureLanHttp = allowInsecureLanHttp
+            reconnectJob?.cancel()
+            reconnectJob = null
+            closeTransport()
+            failPendingDispatchesLocked(DecisionOutcome.FAILED)
+            resetProtocolState(clearThreads = true)
+            return openTransport(endpoints)
+        }
     }
 
     private fun openTransport(endpoints: T3Endpoints): Boolean {
-        state = T3ConnectionState.CONNECTING
-        lastError = ""
+        var gen = 0L
+        synchronized(lock) {
+            gen = ++connectionGeneration
+            state = T3ConnectionState.CONNECTING
+            lastError = ""
+        }
         return try {
             val opened = transportFactory.open(
                 endpoints.wsUrl,
                 mapOf("Authorization" to "Bearer $accessToken"),
                 object : RpcTransportListener {
                     override fun onOpen() {
-                        state = T3ConnectionState.HANDSHAKING
-                        onLog?.invoke("已连接 T3 服务端 (${endpoints.wsUrl})")
-                        startShellSubscription()
+                        if (!isCurrentGeneration(gen)) return
+                        synchronized(lock) {
+                            state = T3ConnectionState.HANDSHAKING
+                            onLog?.invoke("已连接 T3 服务端 (${endpoints.wsUrl})")
+                            startShellSubscription()
+                        }
                     }
 
                     override fun onText(text: String) {
+                        if (!isCurrentGeneration(gen)) return
                         handleText(text)
                     }
 
                     override fun onClosed(code: Int, reason: String) {
+                        if (!isCurrentGeneration(gen)) return
                         handleConnectionFailure(reason.ifBlank { "连接关闭 ($code)" })
                     }
 
                     override fun onFailure(error: Throwable) {
+                        if (!isCurrentGeneration(gen)) return
                         handleConnectionFailure(error.message ?: "WebSocket 连接失败")
                     }
                 },
             )
-            transport = opened
+            synchronized(lock) {
+                if (gen != connectionGeneration) {
+                    try { opened.close() } catch (_: Exception) { }
+                    return false
+                }
+                transport = opened
+            }
             true
         } catch (error: Exception) {
-            handleConnectionFailure(error.message ?: "连接失败")
+            if (isCurrentGeneration(gen)) handleConnectionFailure(error.message ?: "连接失败")
             false
         }
     }
 
+    private fun isCurrentGeneration(gen: Long): Boolean =
+        synchronized(lock) { gen == connectionGeneration }
+
     fun disconnect() {
-        manualDisconnect = true
-        reconnectJob?.cancel()
-        reconnectJob = null
-        closeTransport()
-        pendingRpcMeta.clear()
-        resetProtocolState(clearThreads = true)
-        state = T3ConnectionState.DISCONNECTED
-        lastError = ""
-        onLog?.invoke("已手动断开 T3 连接")
+        synchronized(lock) {
+            manualDisconnect = true
+            reconnectJob?.cancel()
+            reconnectJob = null
+            closeTransport()
+            failPendingDispatchesLocked(DecisionOutcome.FAILED)
+            pendingRpcMeta.clear()
+            resetProtocolState(clearThreads = true)
+            state = T3ConnectionState.DISCONNECTED
+            lastError = ""
+            onLog?.invoke("已手动断开 T3 连接")
+        }
         emitApprovals()
     }
 
     fun handleText(text: String) {
+        synchronized(lock) {
+            handleTextLocked(text)
+        }
+    }
+
+    private fun handleTextLocked(text: String) {
         val parsed = try {
             JSONObject(text)
         } catch (_: Exception) {
@@ -342,7 +456,10 @@ class T3RpcClient(
 
     private fun handleFrame(frame: JSONObject) {
         when (frame.optString("_tag")) {
-            "Ping" -> sendText("{\"_tag\":\"Pong\"}")
+            "Ping" -> {
+                syncedAt = now()
+                sendText("{\"_tag\":\"Pong\"}")
+            }
             "Defect" -> {
                 val message = frame.optJSONObject("defect")?.optString("message")
                     ?.takeIf { it.isNotBlank() } ?: "T3 RPC 协议错误"
@@ -404,6 +521,7 @@ class T3RpcClient(
             "thread.updated" -> {
                 val thread = item.optJSONObject("thread") ?: return false
                 upsertThread(thread)
+                syncedAt = now()
                 return true
             }
             "thread.removed" -> {
@@ -417,8 +535,10 @@ class T3RpcClient(
 
     private fun removeThread(threadId: String): Boolean {
         val pendingId = threads[threadId]?.pending?.id
-        if (!pendingId.isNullOrEmpty()) details.remove(pendingId)
-        inFlightProjection.remove(threadId)
+        if (!pendingId.isNullOrEmpty()) {
+            details.remove(approvalKey(threadId, pendingId))
+            inFlightProjection.remove(approvalKey(threadId, pendingId))
+        }
         projectionAttempts.keys.removeIf { it.startsWith("$threadId:") }
         return threads.remove(threadId) != null
     }
@@ -430,32 +550,41 @@ class T3RpcClient(
         val previous = threads[threadId]
         val pendingObject = thread.optJSONObject("pendingRuntimeRequest")
         val pending = pendingObject?.let {
+            val id = it.optString("id")
+            val parsed = parseIsoMillisOrNull(it.optString("createdAt"))
+            // A missing/invalid createdAt must resolve to one stable fallback,
+            // otherwise the derived revision drifts on every re-read.
+            val stableFallback = previous?.pending
+                ?.takeIf { prior -> prior.id == id }
+                ?.createdAtMs
+                ?: now()
             PendingRequest(
-                id = it.optString("id"),
+                id = id,
                 kind = it.optString("kind", "permission"),
-                createdAtMs = parseIsoMillis(it.optString("createdAt")),
+                createdAtMs = parsed ?: stableFallback,
                 userOnly = it.optBoolean("userOnly", false),
             )
         }
 
         val previousPendingId = previous?.pending?.id
         if (previousPendingId != null && previousPendingId != pending?.id) {
-            details.remove(previousPendingId)
+            details.remove(approvalKey(threadId, previousPendingId))
+            inFlightProjection.remove(approvalKey(threadId, previousPendingId))
         }
 
         val title = thread.optString("title").takeIf { it.isNotEmpty() } ?: "未命名线程"
         threads[threadId] = ThreadState(threadId, title, pending)
 
         if (pending != null && pending.id.isNotEmpty() &&
-            !details.containsKey(pending.id) &&
-            inFlightProjection[threadId] != pending.id
+            !details.containsKey(approvalKey(threadId, pending.id)) &&
+            inFlightProjection[approvalKey(threadId, pending.id)] != pending.id
         ) {
             fetchThreadProjection(threadId, pending.id)
         }
     }
 
     private fun fetchThreadProjection(threadId: String, requestId: String) {
-        inFlightProjection[threadId] = requestId
+        inFlightProjection[approvalKey(threadId, requestId)] = requestId
         val id = nextId()
         pendingRpcMeta[id] = RpcMeta.Projection(threadId, requestId)
         sendText(
@@ -479,16 +608,18 @@ class T3RpcClient(
                 handleConnectionFailure(extractExitError(exit) ?: "T3 待批阅订阅已结束")
             }
             is RpcMeta.Projection -> {
-                if (inFlightProjection[meta.threadId] == meta.requestId) {
-                    inFlightProjection.remove(meta.threadId)
+                val key = approvalKey(meta.threadId, meta.requestId)
+                if (inFlightProjection[key] == meta.requestId) {
+                    inFlightProjection.remove(key)
                 }
                 if (threads[meta.threadId]?.pending?.id != meta.requestId) return
                 if (success) {
                     val value = exit?.optJSONObject("value")
                     val detail = value?.let { extractApprovalDetail(it, meta.requestId) }
                     if (detail != null) {
-                        details[meta.requestId] = detail
+                        details[key] = detail
                         projectionAttempts.remove(projectionKey(meta.threadId, meta.requestId))
+                        syncedAt = now()
                         emitApprovals()
                     }
                 } else {
@@ -497,37 +628,16 @@ class T3RpcClient(
                 }
             }
             is RpcMeta.Dispatch -> {
-                inFlightRequests.remove(meta.requestId)
                 if (success) {
-                    commandKeys[meta.key] = CommandRecord(commandKeys[meta.key]?.commandId ?: meta.key, now())
-                    details.remove(meta.requestId)
-                    val thread = threads[meta.threadId]
-                    if (thread != null && thread.pending?.id == meta.requestId) {
-                        threads[meta.threadId] = thread.copy(pending = null)
-                    }
-                    onDecisionResult?.invoke(
-                        DecisionResult(
-                            requestId = meta.requestId,
-                            threadId = meta.threadId,
-                            opId = meta.opId,
-                            decision = meta.decision,
-                            ok = true,
-                            message = "已提交",
-                        ),
-                    )
-                    emitApprovals()
+                    completeDispatchLocked(requestId, DecisionOutcome.APPLIED, "已提交")
                 } else {
-                    commandKeys.remove(meta.key)
-                    onDecisionResult?.invoke(
-                        DecisionResult(
-                            requestId = meta.requestId,
-                            threadId = meta.threadId,
-                            opId = meta.opId,
-                            decision = meta.decision,
-                            ok = false,
-                            message = extractExitError(exit) ?: "T3 拒绝了审批请求",
-                        ),
-                    )
+                    val error = extractExitError(exit) ?: "T3 拒绝了审批请求"
+                    val outcome = if (isExpiredError(error)) {
+                        DecisionOutcome.EXPIRED
+                    } else {
+                        DecisionOutcome.REJECTED
+                    }
+                    completeDispatchLocked(requestId, outcome, error)
                 }
             }
         }
@@ -543,11 +653,13 @@ class T3RpcClient(
         }
         scope.launch {
             delay(projectionRetryDelayMs(attempt))
-            if (state == T3ConnectionState.DISCONNECTED || manualDisconnect) return@launch
-            if (threads[threadId]?.pending?.id != requestId) return@launch
-            if (details.containsKey(requestId)) return@launch
-            if (inFlightProjection[threadId] == requestId) return@launch
-            fetchThreadProjection(threadId, requestId)
+            synchronized(lock) {
+                if (state == T3ConnectionState.DISCONNECTED || manualDisconnect) return@launch
+                if (threads[threadId]?.pending?.id != requestId) return@launch
+                if (details.containsKey(approvalKey(threadId, requestId))) return@launch
+                if (inFlightProjection[approvalKey(threadId, requestId)] == requestId) return@launch
+                fetchThreadProjection(threadId, requestId)
+            }
         }
     }
 
@@ -583,12 +695,12 @@ class T3RpcClient(
         return null
     }
 
-    override fun pendingApprovals(): List<PendingApproval> {
+    override fun pendingApprovals(): List<PendingApproval> = synchronized(lock) {
         val result = mutableListOf<PendingApproval>()
         for (thread in threads.values) {
             val pending = thread.pending ?: continue
             if (pending.id.isEmpty()) continue
-            val detail = details[pending.id]
+            val detail = details[approvalKey(thread.threadId, pending.id)]
             val fallbackPrompt = if (pending.kind == "user_input") {
                 "Agent 正在等待输入，请查看手机 T3"
             } else {
@@ -604,12 +716,12 @@ class T3RpcClient(
                     prompt = detail?.prompt?.takeIf { it.isNotEmpty() } ?: fallbackPrompt,
                     reason = detail?.reason ?: "",
                     detailReady = detail != null,
-                    userOnly = pending.userOnly || detail?.userOnly == true,
+                    userOnly = pending.userOnly || detail?.userOnly == true || pending.kind == "user_input",
                     createdAtMs = pending.createdAtMs,
                 ),
             )
         }
-        return result.sortedBy { it.createdAtMs }
+        result.sortedBy { it.createdAtMs }
     }
 
     override fun respond(
@@ -618,38 +730,74 @@ class T3RpcClient(
         decision: String,
         opId: String,
         rev: String,
-    ): String? {
-        if (state != T3ConnectionState.ONLINE_SYNCED) return null
-        if (decision !in ProtocolV2.VALID_WATCH_DECISIONS) return null
-        if (requestId.isBlank() || threadId.isBlank() || opId.isBlank()) return null
-
-        cleanupTtl()
-        val key = "$requestId:$rev:$decision"
-        val existing = commandKeys[key]
-        if (existing != null && now() - existing.sentAt < COMMAND_TTL_MS) {
-            return existing.commandId
+        onOutcome: (DecisionOutcome) -> Unit,
+    ) {
+        val requestKey = approvalKey(threadId, requestId)
+        // Exactly-once delivery: a failed send can race the connection-failure
+        // path, so both routes funnel through this guard.
+        val delivered = AtomicBoolean(false)
+        val deliver: (DecisionOutcome) -> Unit = { outcome ->
+            if (delivered.compareAndSet(false, true)) onOutcome(outcome)
         }
-        if (inFlightRequests.containsKey(requestId)) return null
-
-        val commandId = "band-${ProtocolV2.fnv1a64Hex(key)}"
-        commandKeys[key] = CommandRecord(commandId, now())
-        inFlightRequests[requestId] = now()
-
-        val id = nextId()
-        pendingRpcMeta[id] = RpcMeta.Dispatch(key, requestId, threadId, decision, opId)
-        val payload = JSONObject()
-            .put("type", "runtime-request.respond")
-            .put("commandId", commandId)
-            .put("threadId", threadId)
-            .put("requestId", requestId)
-            .put("decision", decision)
-        sendText(buildRequest(id, "orchestration.dispatchCommand", payload))
-        return commandId
+        var immediate: DecisionOutcome? = null
+        synchronized(lock) {
+            if (state != T3ConnectionState.ONLINE_SYNCED) {
+                immediate = DecisionOutcome.FAILED
+            } else if (decision !in ProtocolV2.VALID_WATCH_DECISIONS) {
+                immediate = DecisionOutcome.REJECTED
+            } else if (requestId.isBlank() || threadId.isBlank() || opId.isBlank()) {
+                immediate = DecisionOutcome.FAILED
+            } else {
+                cleanupTtlLocked()
+                val key = commandKey(opId, threadId, requestId, rev, decision)
+                val existing = appliedCommands[key]
+                if (existing != null && now() - existing.sentAt < COMMAND_TTL_MS) {
+                    // Only a real APPLIED result is cached and replayed.
+                    immediate = DecisionOutcome.APPLIED
+                } else if (inFlightRequests.containsKey(requestKey)) {
+                    immediate = DecisionOutcome.FAILED
+                } else {
+                    inFlightRequests[requestKey] = now()
+                    val commandId = "band-${ProtocolV2.fnv1a64Hex(key)}"
+                    val id = nextId()
+                    pendingRpcMeta[id] = RpcMeta.Dispatch(key, requestId, threadId, decision, opId)
+                    dispatchCallbacks[id] = DispatchCallback(
+                        key = key,
+                        requestKey = requestKey,
+                        commandId = commandId,
+                        threadId = threadId,
+                        requestId = requestId,
+                        decision = decision,
+                        opId = opId,
+                        callback = deliver,
+                    )
+                    val payload = JSONObject()
+                        .put("type", "runtime-request.respond")
+                        .put("commandId", commandId)
+                        .put("threadId", threadId)
+                        .put("requestId", requestId)
+                        .put("decision", decision)
+                    val sent = sendText(buildRequest(id, "orchestration.dispatchCommand", payload))
+                    if (!sent) {
+                        pendingRpcMeta.remove(id)
+                        dispatchCallbacks.remove(id)
+                        inFlightRequests.remove(requestKey)
+                        immediate = DecisionOutcome.FAILED
+                    } else {
+                        dispatchTimeouts[id] = scope.launch {
+                            delay(COMMAND_TTL_MS)
+                            completeDispatch(id, DecisionOutcome.EXPIRED, "审批提交超时")
+                        }
+                    }
+                }
+            }
+        }
+        immediate?.let { deliver(it) }
     }
 
-    private fun cleanupTtl() {
+    private fun cleanupTtlLocked() {
         val cutoff = now() - COMMAND_TTL_MS
-        commandKeys.entries.removeIf { it.value.sentAt < cutoff }
+        appliedCommands.entries.removeIf { it.value.sentAt < cutoff }
         inFlightRequests.entries.removeIf { it.value < cutoff }
     }
 
@@ -668,8 +816,11 @@ class T3RpcClient(
         pendingRpcMeta.clear()
         inFlightProjection.clear()
         projectionAttempts.clear()
-        commandKeys.clear()
+        appliedCommands.clear()
         inFlightRequests.clear()
+        dispatchCallbacks.clear()
+        for (job in dispatchTimeouts.values) job.cancel()
+        dispatchTimeouts.clear()
         if (clearThreads) {
             threads.clear()
             details.clear()
@@ -687,24 +838,28 @@ class T3RpcClient(
 
     private fun nextId(): String = (nextRpcId++).toString()
 
-    private fun sendText(text: String) {
+    private fun sendText(text: String): Boolean {
         val current = transport
-        if (current == null) return
-        try {
+        if (current == null) return false
+        return try {
             current.send(text)
         } catch (error: Exception) {
             handleConnectionFailure("WS 发送失败: ${error.message}")
+            false
         }
     }
 
     private fun handleConnectionFailure(message: String) {
-        closeTransport()
-        pendingRpcMeta.clear()
-        inFlightProjection.clear()
-        resetProtocolState(clearThreads = true)
-        lastError = message
-        onLog?.invoke("T3 连接失败: $message")
-        state = if (manualDisconnect) T3ConnectionState.DISCONNECTED else T3ConnectionState.RECONNECTING
+        synchronized(lock) {
+            closeTransport()
+            failPendingDispatchesLocked(DecisionOutcome.FAILED)
+            pendingRpcMeta.clear()
+            inFlightProjection.clear()
+            resetProtocolState(clearThreads = true)
+            lastError = message
+            onLog?.invoke("T3 连接失败: $message")
+            state = if (manualDisconnect) T3ConnectionState.DISCONNECTED else T3ConnectionState.RECONNECTING
+        }
         emitApprovals()
         if (!manualDisconnect && reconnectEnabled && serverUrl.isNotBlank() && accessToken.isNotBlank()) {
             scheduleReconnect()
@@ -715,16 +870,26 @@ class T3RpcClient(
         if (reconnectJob?.isActive == true) return
         var attempt = 0
         reconnectJob = scope.launch {
-            while (!manualDisconnect && state != T3ConnectionState.ONLINE_SYNCED) {
+            while (true) {
+                val shouldContinue = synchronized(lock) {
+                    !manualDisconnect && state != T3ConnectionState.ONLINE_SYNCED
+                }
+                if (!shouldContinue) break
                 delay(reconnectDelayMs(attempt))
                 attempt += 1
-                if (manualDisconnect) break
-                val endpoints = try {
-                    normalizeEndpoints(serverUrl, allowInsecureLanHttp)
-                } catch (error: Exception) {
-                    lastError = error.message ?: "重连地址校验失败"
-                    break
+                val endpoints: T3Endpoints? = synchronized(lock) {
+                    if (manualDisconnect) {
+                        null
+                    } else {
+                        try {
+                            normalizeEndpoints(serverUrl, allowInsecureLanHttp)
+                        } catch (error: Exception) {
+                            lastError = error.message ?: "重连地址校验失败"
+                            null
+                        }
+                    }
                 }
+                if (endpoints == null) break
                 onLog?.invoke("尝试自动重连 T3…")
                 if (openTransport(endpoints)) break
             }
@@ -734,6 +899,7 @@ class T3RpcClient(
     private fun closeTransport() {
         val current = transport
         transport = null
+        connectionGeneration += 1
         try {
             current?.close()
         } catch (_: Exception) {
@@ -747,7 +913,13 @@ class T3RpcClient(
     }
 
     private fun emitApprovals() {
-        onApprovalsChanged?.invoke()
+        for (listener in changeListeners) {
+            try {
+                listener.invoke()
+            } catch (_: Exception) {
+                // a broken listener must never break the client
+            }
+        }
     }
 
     /**
@@ -776,16 +948,94 @@ class T3RpcClient(
         return null
     }
 
-    private fun parseIsoMillis(value: String): Long {
-        if (value.isBlank()) return now()
+    private fun parseIsoMillisOrNull(value: String): Long? {
+        if (value.isBlank()) return null
         return try {
             Instant.parse(value).toEpochMilli()
         } catch (_: Exception) {
             try {
                 OffsetDateTime.parse(value).toInstant().toEpochMilli()
             } catch (_: Exception) {
-                now()
+                null
             }
+        }
+    }
+
+    private fun approvalKey(threadId: String, requestId: String): String =
+        "$threadId\u0000$requestId"
+
+    private fun commandKey(
+        opId: String,
+        threadId: String,
+        requestId: String,
+        rev: String,
+        decision: String,
+    ): String = "$opId\u0000$threadId\u0000$requestId\u0000$rev\u0000$decision"
+
+    private fun isExpiredError(message: String): Boolean {
+        val lower = message.lowercase()
+        return lower.contains("expire") || lower.contains("过期") || lower.contains("超时")
+    }
+
+    private fun completeDispatch(rpcId: String, outcome: DecisionOutcome, message: String) {
+        var decisionResult: DecisionResult? = null
+        var callback: ((DecisionOutcome) -> Unit)? = null
+        synchronized(lock) {
+            val record = dispatchCallbacks.remove(rpcId) ?: return
+            dispatchTimeouts.remove(rpcId)?.cancel()
+            inFlightRequests.remove(record.requestKey)
+            if (outcome == DecisionOutcome.APPLIED) {
+                appliedCommands[record.key] = CommandRecord(record.commandId, now())
+                details.remove(approvalKey(record.threadId, record.requestId))
+                val thread = threads[record.threadId]
+                if (thread != null && thread.pending?.id == record.requestId) {
+                    threads[record.threadId] = thread.copy(pending = null)
+                }
+            }
+            decisionResult = DecisionResult(
+                requestId = record.requestId,
+                threadId = record.threadId,
+                opId = record.opId,
+                decision = record.decision,
+                ok = outcome == DecisionOutcome.APPLIED,
+                message = if (outcome == DecisionOutcome.APPLIED) "已提交" else message,
+            )
+            callback = record.callback
+        }
+        decisionResult?.let { onDecisionResult?.invoke(it) }
+        callback?.invoke(outcome)
+        emitApprovals()
+    }
+
+    private fun completeDispatchLocked(rpcId: String, outcome: DecisionOutcome, message: String) {
+        val record = dispatchCallbacks.remove(rpcId) ?: return
+        dispatchTimeouts.remove(rpcId)?.cancel()
+        inFlightRequests.remove(record.requestKey)
+        if (outcome == DecisionOutcome.APPLIED) {
+            appliedCommands[record.key] = CommandRecord(record.commandId, now())
+            details.remove(approvalKey(record.threadId, record.requestId))
+            val thread = threads[record.threadId]
+            if (thread != null && thread.pending?.id == record.requestId) {
+                threads[record.threadId] = thread.copy(pending = null)
+            }
+        }
+        onDecisionResult?.invoke(
+            DecisionResult(
+                requestId = record.requestId,
+                threadId = record.threadId,
+                opId = record.opId,
+                decision = record.decision,
+                ok = outcome == DecisionOutcome.APPLIED,
+                message = if (outcome == DecisionOutcome.APPLIED) "已提交" else message,
+            ),
+        )
+        record.callback.invoke(outcome)
+        emitApprovals()
+    }
+
+    private fun failPendingDispatchesLocked(outcome: DecisionOutcome) {
+        for (id in dispatchCallbacks.keys.toList()) {
+            completeDispatchLocked(id, outcome, "T3 连接已断开")
         }
     }
 }

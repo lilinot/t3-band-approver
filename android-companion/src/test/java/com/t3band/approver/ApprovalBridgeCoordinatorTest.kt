@@ -2,6 +2,7 @@ package com.t3band.approver
 
 import com.t3band.approver.bridge.ApprovalBridgeCoordinator
 import com.t3band.approver.protocol.ProtocolV2
+import com.t3band.approver.t3.DecisionOutcome
 import com.t3band.approver.t3.DecisionResult
 import com.t3band.approver.t3.PendingApproval
 import com.t3band.approver.t3.T3ApprovalSource
@@ -22,9 +23,13 @@ class ApprovalBridgeCoordinatorTest {
         var online = false
         val pending = mutableListOf<PendingApproval>()
         val responses = mutableListOf<Response>()
-        var respondResult: String? = "cmd-1"
+        /** When set, `respond` resolves synchronously (e.g. send=false / offline). */
+        var immediateOutcome: DecisionOutcome? = null
+        /** When true, `respond` fails the command like a dropped connection. */
+        var failDispatch = false
 
-        private var changeListener: (() -> Unit)? = null
+        private val changeListeners = mutableListOf<() -> Unit>()
+        private val outstanding = mutableListOf<(DecisionOutcome) -> Unit>()
         private var decisionListener: ((DecisionResult) -> Unit)? = null
 
         data class Response(
@@ -45,13 +50,19 @@ class ApprovalBridgeCoordinatorTest {
             decision: String,
             opId: String,
             rev: String,
-        ): String? {
+            onOutcome: (DecisionOutcome) -> Unit,
+        ) {
             responses.add(Response(requestId, threadId, decision, opId, rev))
-            return respondResult
+            val immediate = if (failDispatch) DecisionOutcome.FAILED else immediateOutcome
+            if (immediate != null) onOutcome(immediate) else outstanding.add(onOutcome)
         }
 
-        override fun setChangeListener(listener: (() -> Unit)?) {
-            changeListener = listener
+        override fun addChangeListener(listener: () -> Unit) {
+            changeListeners.add(listener)
+        }
+
+        override fun removeChangeListener(listener: () -> Unit) {
+            changeListeners.remove(listener)
         }
 
         override fun setDecisionListener(listener: ((DecisionResult) -> Unit)?) {
@@ -59,7 +70,14 @@ class ApprovalBridgeCoordinatorTest {
         }
 
         fun notifyChanged() {
-            changeListener?.invoke()
+            changeListeners.toList().forEach { it() }
+        }
+
+        /** Resolve every in-flight dispatch with the server's real outcome. */
+        fun emitOutcome(outcome: DecisionOutcome) {
+            val callbacks = outstanding.toList()
+            outstanding.clear()
+            callbacks.forEach { it(outcome) }
         }
     }
 
@@ -244,7 +262,72 @@ class ApprovalBridgeCoordinatorTest {
         coordinator.onWatchMessage("node-1", decideRaw(target, "accept", "op-dup", rev))
 
         assertEquals(1, source.responses.size)
+        // Dispatching is not confirmation: no ack may claim applied yet.
+        assertTrue(
+            "no ack before T3 confirms",
+            transport.sent.none { JSONObject(String(it.second, Charsets.UTF_8)).optString("t") == "ack" },
+        )
+
+        source.emitOutcome(DecisionOutcome.APPLIED)
+        val ack = transport.lastJson()
+        assertEquals("ack", ack.getString("t"))
+        assertEquals("applied", ack.getString("status"))
+        assertEquals("op-dup", ack.getString("opId"))
+
+        // A replayed opId is served from the ack cache, not re-dispatched.
+        coordinator.onWatchMessage("node-1", decideRaw(target, "accept", "op-dup", rev))
+        assertEquals(1, source.responses.size)
         assertEquals("applied", transport.lastJson().getString("status"))
+    }
+
+    @Test
+    fun failureOutcomesReachTheBandAsFailedRejectedExpired() {
+        val cases = listOf(
+            DecisionOutcome.FAILED to "failed",
+            DecisionOutcome.REJECTED to "rejected",
+            DecisionOutcome.EXPIRED to "expired",
+        )
+        for ((outcome, expected) in cases) {
+            val source = FakeSource()
+            val transport = FakeTransport()
+            val coordinator = ApprovalBridgeCoordinator(source, transport)
+            coordinator.bindNode("node-1", "Band")
+            val request = pending()
+            source.pending.add(request)
+            val rev = ProtocolV2.computeItemRevision(coordinator.approvalItem(request))
+
+            coordinator.onWatchMessage("node-1", decideRaw(request, "accept", "op-$expected", rev))
+            assertTrue(
+                "$outcome must not ack applied before resolution",
+                transport.sent.none { JSONObject(String(it.second, Charsets.UTF_8)).optString("t") == "ack" },
+            )
+            source.emitOutcome(outcome)
+
+            val ack = transport.lastJson()
+            assertEquals("ack", ack.getString("t"))
+            assertEquals(expected, ack.getString("status"))
+        }
+    }
+
+    @Test
+    fun droppedDispatchIsReportedAsFailed() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val coordinator = ApprovalBridgeCoordinator(source, transport)
+        coordinator.bindNode("node-1", "Band")
+        val request = pending()
+        source.pending.add(request)
+        source.failDispatch = true
+        val rev = ProtocolV2.computeItemRevision(coordinator.approvalItem(request))
+
+        coordinator.onWatchMessage("node-1", decideRaw(request, "accept", "op-drop", rev))
+
+        val ack = transport.lastJson()
+        assertEquals("ack", ack.getString("t"))
+        assertEquals("failed", ack.getString("status"))
+        assertTrue(
+            transport.sent.none { JSONObject(String(it.second, Charsets.UTF_8)).optString("status") == "applied" },
+        )
     }
 
     // ------------------------------------------------------------------
@@ -258,8 +341,9 @@ class ApprovalBridgeCoordinatorTest {
         val coordinator = ApprovalBridgeCoordinator(source, transport)
         val request = pending()
         source.pending.add(request)
+        val rev = coordinator.revisionOf(request)
 
-        val result = coordinator.decideFromPhone(request.requestId, "accept")
+        val result = coordinator.decideFromPhone(request.threadId, request.requestId, rev, "accept")
 
         assertTrue(result.ok)
         assertEquals(1, source.responses.size)
@@ -273,11 +357,90 @@ class ApprovalBridgeCoordinatorTest {
         val coordinator = ApprovalBridgeCoordinator(source, transport)
         val request = pending(requestId = "r2", threadId = "t2", detailReady = false)
         source.pending.add(request)
+        val rev = coordinator.revisionOf(request)
 
-        val result = coordinator.decideFromPhone("r2", "accept")
+        val result = coordinator.decideFromPhone("t2", "r2", rev, "accept")
 
         assertFalse(result.ok)
         assertTrue(source.responses.isEmpty())
+    }
+
+    @Test
+    fun phoneStaleRevisionIsRejectedWithReloadHint() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val coordinator = ApprovalBridgeCoordinator(source, transport)
+        val request = pending()
+        source.pending.add(request)
+
+        val result = coordinator.decideFromPhone("t1", "r1", "deadbeefdeadbeef", "accept")
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("请求已变更"))
+        assertTrue(source.responses.isEmpty())
+    }
+
+    @Test
+    fun phoneSynchronousFailureIsSurfaced() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val coordinator = ApprovalBridgeCoordinator(source, transport)
+        val request = pending()
+        source.pending.add(request)
+        source.immediateOutcome = DecisionOutcome.FAILED
+
+        val result = coordinator.decideFromPhone("t1", "r1", coordinator.revisionOf(request), "accept")
+
+        assertFalse(result.ok)
+        assertEquals(1, source.responses.size)
+    }
+
+    @Test
+    fun sameRequestIdOnTwoThreadsStaysIsolated() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val coordinator = ApprovalBridgeCoordinator(source, transport)
+        val onA = pending(requestId = "dup", threadId = "ta")
+        val onB = pending(requestId = "dup", threadId = "tb")
+        source.pending.add(onA)
+        source.pending.add(onB)
+
+        // Both composite keys surface independently.
+        assertEquals(2, coordinator.currentApprovals().size)
+
+        val result = coordinator.decideFromPhone("ta", "dup", coordinator.revisionOf(onA), "accept")
+
+        assertTrue(result.ok)
+        assertEquals(1, source.responses.size)
+        assertEquals("ta", source.responses[0].threadId)
+        assertEquals("dup", source.responses[0].requestId)
+    }
+
+    // ------------------------------------------------------------------
+    // syncedAt freshness
+    // ------------------------------------------------------------------
+
+    @Test
+    fun syncedAtKeepsRefreshingWhileOnline() {
+        val source = FakeSource()
+        val transport = FakeTransport()
+        val clock = longArrayOf(1_000_000L)
+        val coordinator = ApprovalBridgeCoordinator(source, transport) { clock[0] }
+        source.online = true
+
+        val first = coordinator.buildStatePacket(1).getLong("syncedAt")
+        assertEquals(1_000_000L, first)
+
+        // More than a minute later the link is still fresh, not frozen at the
+        // first snapshot (which would lock the band out of approving).
+        clock[0] += 61_000L
+        val second = coordinator.buildStatePacket(1).getLong("syncedAt")
+        assertEquals(1_061_000L, second)
+
+        clock[0] += 5_000L
+        coordinator.onPendingChanged()
+        val third = coordinator.buildStatePacket(1).getLong("syncedAt")
+        assertEquals(1_066_000L, third)
     }
 
     // ------------------------------------------------------------------

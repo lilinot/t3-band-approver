@@ -8,6 +8,19 @@ enum class T3ConnectionState {
     RECONNECTING,
 }
 
+/**
+ * Real outcome of a T3 approval dispatch, resolved only once the server answers.
+ *
+ * The wrist ack must never claim `applied` before [APPLIED] is actually seen:
+ * sending a command is not the same as T3 accepting it.
+ */
+enum class DecisionOutcome {
+    APPLIED,
+    REJECTED,
+    EXPIRED,
+    FAILED,
+}
+
 data class PendingApproval(
     val requestId: String,
     val threadId: String,
@@ -35,8 +48,24 @@ data class DecisionResult(
 interface T3ApprovalSource {
     fun isOnlineSynced(): Boolean
     fun pendingApprovals(): List<PendingApproval>
-    fun respond(requestId: String, threadId: String, decision: String, opId: String, rev: String): String?
-    fun setChangeListener(listener: (() -> Unit)?)
+
+    /**
+     * Dispatch a decision and report the server's real outcome asynchronously.
+     * Implementations must invoke [onOutcome] exactly once, and must never
+     * report [DecisionOutcome.APPLIED] until T3 confirms `Exit.Success`.
+     */
+    fun respond(
+        requestId: String,
+        threadId: String,
+        decision: String,
+        opId: String,
+        rev: String,
+        onOutcome: (DecisionOutcome) -> Unit,
+    )
+
+    /** Multi-subscriber: never replace another component's listener. */
+    fun addChangeListener(listener: () -> Unit)
+    fun removeChangeListener(listener: () -> Unit)
     fun setDecisionListener(listener: ((DecisionResult) -> Unit)?)
 }
 

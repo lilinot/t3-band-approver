@@ -854,6 +854,11 @@
     },
 
     handleState(msg) {
+      // Out-of-order guard: ignore any state packet older than the newest seq
+      // we have already applied, so a delayed push cannot roll the UI back.
+      if (typeof msg.seq === 'number' && msg.seq < this.seq) {
+        return
+      }
       var prevLen = this.items.length
       this.nowMs = Date.now()
       this.syncing = false
@@ -900,6 +905,9 @@
     handleAck(msg) {
       var pending = this.pendingOpId
       if (!pending || msg.opId !== pending.opId || msg.id !== pending.id) return
+      // When the ack carries a revision, it must match the immutable snapshot
+      // we submitted; otherwise the request changed under us and this ack is stale.
+      if (typeof msg.rev === 'string' && msg.rev && pending.rev && msg.rev !== pending.rev) return
       if (this.submitTimer) {
         clearTimeout(this.submitTimer)
         this.submitTimer = null

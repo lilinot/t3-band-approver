@@ -12,10 +12,13 @@ import com.t3band.approver.t3.T3RpcClient
 import com.t3band.approver.wear.PingProbeReport
 import com.t3band.approver.wear.XiaomiMiWearTransport
 import com.xiaomi.xms.wearable.node.Node
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.coroutineContext
 
 /**
  * Process-wide companion runtime.
@@ -40,6 +43,18 @@ object CompanionRuntime {
 
     @Volatile
     private var initialized = false
+
+    /**
+     * Independently tracked foreground-service state. The Stop button must stay
+     * enabled for as long as the service is alive, even if the T3 socket is
+     * momentarily down.
+     */
+    @Volatile
+    var isServiceRunning: Boolean = false
+
+    /** The pairing exchange currently in flight, cancelled on config changes. */
+    @Volatile
+    private var pairingJob: Job? = null
 
     lateinit var store: SecureConfigStore
         private set
@@ -67,7 +82,7 @@ object CompanionRuntime {
             log("T3 状态: ${stateLabel(state)}")
             notifyChanged()
         }
-        rpc.onApprovalsChanged = { notifyChanged() }
+        rpc.addChangeListener { notifyChanged() }
         rpc.onDecisionResult = { result ->
             log("T3 审批回执: ${result.message}")
             notifyChanged()
@@ -156,12 +171,20 @@ object CompanionRuntime {
     fun pendingApprovals(): List<PendingApproval> =
         if (initialized) coordinator.currentApprovals() else emptyList()
 
-    fun decideFromPhone(requestId: String, decision: String): com.t3band.approver.t3.DecisionResult =
+    fun revisionOf(pending: PendingApproval): String =
+        if (initialized) coordinator.revisionOf(pending) else ""
+
+    fun decideFromPhone(
+        threadId: String,
+        requestId: String,
+        expectedRev: String,
+        decision: String,
+    ): com.t3band.approver.t3.DecisionResult =
         if (initialized) {
-            coordinator.decideFromPhone(requestId, decision)
+            coordinator.decideFromPhone(threadId, requestId, expectedRev, decision)
         } else {
             com.t3band.approver.t3.DecisionResult(
-                requestId, "", "", decision, false, "伴侣运行时尚未初始化"
+                requestId, threadId, "", decision, false, "伴侣运行时尚未初始化"
             )
         }
 
@@ -176,6 +199,9 @@ object CompanionRuntime {
      */
     fun updateServerUrl(newUrl: String): Boolean {
         if (!initialized) return false
+        // Any in-flight pairing result is now stale; cancel it immediately.
+        pairingJob?.cancel()
+        pairingJob = null
         val changed = store.updateServerUrl(newUrl)
         if (changed) {
             if (rpc.state != T3ConnectionState.DISCONNECTED) rpc.disconnect()
@@ -185,29 +211,61 @@ object CompanionRuntime {
         return changed
     }
 
-    suspend fun exchangePairingCode(code: String): Result<T3RpcClient.PairingResult> =
-        withContext(Dispatchers.IO) {
+    suspend fun exchangePairingCode(code: String): Result<T3RpcClient.PairingResult> {
+        if (!initialized) {
+            return Result.failure(IllegalStateException("伴侣运行时尚未初始化"))
+        }
+        // Snapshot the endpoint + version before the network round-trip so the
+        // result can be rejected atomically if the URL changes meanwhile.
+        val urlSnapshot = store.serverUrl
+        val versionSnapshot = store.configVersion
+        val allowInsecure = store.allowInsecureLanHttp
+        if (urlSnapshot.isBlank()) {
+            return Result.failure(IllegalStateException("请先填写 T3 地址"))
+        }
+        val job = coroutineContext[Job]
+        pairingJob?.cancel()
+        pairingJob = job
+        return withContext(Dispatchers.IO) {
             try {
-                val url = store.serverUrl
-                if (url.isBlank()) throw IllegalStateException("请先填写 T3 地址")
                 val result = T3RpcClient.exchangePairingCode(
-                    serverUrl = url,
+                    serverUrl = urlSnapshot,
                     pairingCode = code,
-                    allowInsecureLanHttp = store.allowInsecureLanHttp,
+                    allowInsecureLanHttp = allowInsecure,
                 )
-                store.setAccessToken(result.accessToken)
+                val saved = store.setAccessTokenIfVersionMatches(
+                    urlSnapshot,
+                    versionSnapshot,
+                    result.accessToken,
+                )
+                if (!saved) {
+                    log("配对结果已作废：T3 地址或配置在配对期间发生变化")
+                    notifyChanged()
+                    return@withContext Result.failure(
+                        IllegalStateException("T3 地址已变更，配对结果已作废，请重新配对"),
+                    )
+                }
                 log("已换取并加密保存 Token（作用域: ${result.scope}）")
                 notifyChanged()
                 Result.success(result)
+            } catch (error: CancellationException) {
+                log("配对已取消")
+                notifyChanged()
+                throw error
             } catch (error: Exception) {
                 log("换取 Token 失败: ${error.message}")
                 notifyChanged()
                 Result.failure(error)
+            } finally {
+                if (pairingJob === job) pairingJob = null
             }
         }
+    }
 
     fun clearToken() {
         if (!initialized) return
+        pairingJob?.cancel()
+        pairingJob = null
         store.clearToken()
         if (rpc.state != T3ConnectionState.DISCONNECTED) rpc.disconnect()
         log("已清除本地 Token")
@@ -284,12 +342,18 @@ object CompanionRuntime {
     // ------------------------------------------------------------------
 
     private val bearerPattern = Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}")
-    private val tokenFieldPattern = Regex("(?i)(access_token\\s*[=:]\\s*\"?)[A-Za-z0-9._~+/=-]{8,}")
+    private val tokenFieldPattern = Regex("(?i)((?:access_)?token\\s*[=:]\\s*\"?)[A-Za-z0-9._~+/=-]{8,}")
+    private val jsonTokenPattern = Regex("(?i)(\"(?:access_)?token\"\\s*:\\s*\")[^\"]{4,}")
+    private val pairingCodePattern = Regex("(?i)(pairing[_ ]?code\\s*[=:]\\s*\"?)[A-Za-z0-9._~+/=-]{6,}")
+    private val urlCredentialPattern = Regex("(?i)(://)[^/@\\s]+@")
     private val longHexPattern = Regex("\\b[A-Fa-f0-9]{32,}\\b")
 
     fun mask(line: String): String {
         var masked = bearerPattern.replace(line, "\$1***")
         masked = tokenFieldPattern.replace(masked, "\$1***")
+        masked = jsonTokenPattern.replace(masked, "\$1***")
+        masked = pairingCodePattern.replace(masked, "\$1***")
+        masked = urlCredentialPattern.replace(masked, "\$1***@")
         masked = longHexPattern.replace(masked, "***")
         return masked
     }

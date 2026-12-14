@@ -3,6 +3,14 @@ plugins {
     id 'org.jetbrains.kotlin.android' version '2.0.21'
 }
 
+// Google's official Maven Central mirror first, so GitHub runners never hit a
+// Maven Central HTTP 429 during dependency resolution.
+repositories {
+    google()
+    maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+    mavenCentral()
+}
+
 def companionKeystore = System.getenv('COMPANION_KEYSTORE')
 def companionPassword = System.getenv('COMPANION_SIGNING_PASSWORD')
 def companionAlias = System.getenv('COMPANION_KEY_ALIAS')

@@ -1,8 +1,8 @@
 {
   "package": "com.t3band.approver",
   "name": "T3 批阅",
-  "versionName": "0.1.0",
-  "versionCode": 1,
+  "versionName": "0.2.0",
+  "versionCode": 2,
   "minPlatformVersion": 1000,
   "minAPILevel": 1,
   "icon": "/common/logo.png",

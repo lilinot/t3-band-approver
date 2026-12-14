@@ -3,6 +3,7 @@ package com.t3band.approver.wear
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.t3band.approver.protocol.ProtocolV2
 import com.xiaomi.xms.wearable.Wearable
@@ -165,7 +166,16 @@ class XiaomiMiWearTransport(context: Context) : WatchTransport {
     fun requestPermission(nodeId: String, onResult: (Boolean) -> Unit, onError: (Throwable) -> Unit) {
         try {
             authApi.requestPermission(nodeId, Permission.DEVICE_MANAGER)
-                .addOnSuccessListener(mainExecutor) { _ -> onResult(true) }
+                .addOnSuccessListener(mainExecutor) { permissions ->
+                    // The SDK returns the granted Permission[]; an empty array
+                    // is not a grant. Re-check when DEVICE_MANAGER is absent.
+                    val granted = permissions?.any { it == Permission.DEVICE_MANAGER } == true
+                    if (granted) {
+                        onResult(true)
+                    } else {
+                        checkPermission(nodeId, onResult, onError)
+                    }
+                }
                 .addOnFailureListener(mainExecutor) { error -> onError(error) }
         } catch (error: Exception) {
             onError(error)
@@ -176,40 +186,64 @@ class XiaomiMiWearTransport(context: Context) : WatchTransport {
      * Send `count` pings (`{v:2,t:"ping",n}`) and match `{v:2,t:"pong",n}`
      * replies, reporting success rate and RTT statistics.
      */
+    private val pingLock = Any()
+    private var pingRoundInFlight = false
+    private var pingSeq = 0
+
     fun runPingProbe(count: Int = 10, timeoutMs: Long = 5000L, onResult: (PingProbeReport) -> Unit) {
         val target = boundNodeId
         val total = count.coerceIn(1, 50)
+        synchronized(pingLock) {
+            if (pingRoundInFlight) {
+                // One probe round at a time; a second tap must not interleave.
+                onResult(PingProbeReport(total, 0, null, null, null))
+                return
+            }
+            pingRoundInFlight = true
+        }
         if (target == null) {
+            synchronized(pingLock) { pingRoundInFlight = false }
             onResult(PingProbeReport(total, 0, null, null, null))
             return
         }
 
+        // Sequence numbers are globally unique across rounds so a late pong
+        // from a previous round can never be attributed to this one.
+        val base = synchronized(pingLock) {
+            val start = pingSeq
+            pingSeq += total
+            start
+        }
         val sentAt = ConcurrentHashMap<Int, Long>()
         val rtts = ConcurrentHashMap<Int, Long>()
-        val observer: (String, ByteArray) -> Unit = { _, bytes ->
-            try {
-                val message = JSONObject(String(bytes, Charsets.UTF_8))
-                if (message.optInt("v", 0) == 2 && message.optString("t") == "pong") {
-                    val number = message.optInt("n", -1)
-                    val start = sentAt[number]
-                    if (start != null && !rtts.containsKey(number)) {
-                        rtts[number] = System.currentTimeMillis() - start
+        val observer: (String, ByteArray) -> Unit = { sourceNode, bytes ->
+            if (sourceNode == target) {
+                try {
+                    val message = JSONObject(String(bytes, Charsets.UTF_8))
+                    if (message.optInt("v", 0) == 2 && message.optString("t") == "pong") {
+                        val number = message.optInt("n", -1)
+                        val start = sentAt[number]
+                        if (start != null && !rtts.containsKey(number)) {
+                            rtts[number] = SystemClock.elapsedRealtime() - start
+                        }
                     }
+                } catch (_: Exception) {
+                    // ignore non-JSON payloads during the probe
                 }
-            } catch (_: Exception) {
-                // ignore non-JSON payloads during the probe
             }
         }
 
         addObserver(observer)
         val handler = Handler(Looper.getMainLooper())
-        for (index in 1..total) {
-            sentAt[index] = System.currentTimeMillis()
-            val packet = JSONObject().put("v", 2).put("t", "ping").put("n", index)
+        for (offset in 1..total) {
+            val seq = base + offset
+            sentAt[seq] = SystemClock.elapsedRealtime()
+            val packet = JSONObject().put("v", 2).put("t", "ping").put("n", seq)
             send(target, ProtocolV2.encodePacket(packet).toByteArray(Charsets.UTF_8))
         }
         handler.postDelayed({
             removeObserver(observer)
+            synchronized(pingLock) { pingRoundInFlight = false }
             val values = rtts.values.toList()
             onResult(
                 PingProbeReport(

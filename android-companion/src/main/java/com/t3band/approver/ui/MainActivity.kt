@@ -150,7 +150,10 @@ class MainActivity : AppCompatActivity(), CompanionRuntime.Listener {
     }
 
     private fun setupRecycler() {
-        adapter = ApprovalAdapter { pending, decision -> onPhoneDecision(pending, decision) }
+        adapter = ApprovalAdapter(
+            revisionOf = { pending -> CompanionRuntime.revisionOf(pending) },
+            onDecision = { pending, decision, rev -> onPhoneDecision(pending, decision, rev) },
+        )
         rvApprovals.layoutManager = LinearLayoutManager(this)
         rvApprovals.adapter = adapter
         rvApprovals.isNestedScrollingEnabled = false
@@ -220,14 +223,15 @@ class MainActivity : AppCompatActivity(), CompanionRuntime.Listener {
             null -> "互联权限: 未检查"
         }
 
-        tvServiceStatus.text = if (CompanionRuntime.isRunning()) "后台服务: 运行中" else "后台服务: 未启动"
+        tvServiceStatus.text =
+            if (CompanionRuntime.isServiceRunning) "后台服务: 运行中" else "后台服务: 未启动"
         tvTokenStatus.text = if (CompanionRuntime.store.hasToken()) "Token: 已加密保存" else "Token: 未设置"
 
         val approvals = CompanionRuntime.pendingApprovals()
         adapter.submit(approvals)
         tvEmptyApprovals.visibility = if (approvals.isEmpty()) View.VISIBLE else View.GONE
         rvApprovals.visibility = if (approvals.isEmpty()) View.GONE else View.VISIBLE
-        btnStopService.isEnabled = CompanionRuntime.isRunning()
+        btnStopService.isEnabled = CompanionRuntime.isServiceRunning
     }
 
     private fun bindBand() {
@@ -330,8 +334,13 @@ class MainActivity : AppCompatActivity(), CompanionRuntime.Listener {
         }
     }
 
-    private fun onPhoneDecision(pending: PendingApproval, decision: String) {
-        val result = CompanionRuntime.decideFromPhone(pending.requestId, decision)
+    private fun onPhoneDecision(pending: PendingApproval, decision: String, expectedRev: String) {
+        val result = CompanionRuntime.decideFromPhone(
+            pending.threadId,
+            pending.requestId,
+            expectedRev,
+            decision,
+        )
         toast(if (result.ok) "已提交: ${result.message}" else "提交失败: ${result.message}")
         refreshUi()
     }

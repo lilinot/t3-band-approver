@@ -44,6 +44,46 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun requestKindIsCappedAndPlaceholderStaysEmpty() {
+        val longKind = "k".repeat(40)
+        val item = JSONObject()
+            .put("id", "r1")
+            .put("tid", "t1")
+            .put("requestKind", longKind)
+            .put("prompt", "x")
+            .put("allowWatchApprove", true)
+        val compact = ProtocolV2.compactApprovalItem(item)
+        assertEquals("kind length", 24, compact.getString("k").length)
+        assertEquals("kind value", "k".repeat(23) + "\u2026", compact.getString("k"))
+
+        val items = mutableListOf<JSONObject>()
+        for (index in 0 until 5) {
+            items.add(
+                JSONObject()
+                    .put("id", "r$index")
+                    .put("tid", "t$index")
+                    .put("requestKind", "command")
+                    .put("prompt", "x".repeat(400))
+                    .put("risk", "low")
+                    .put("allowWatchApprove", true)
+                    .put("ts", 1800000000000L + index),
+            )
+        }
+        val packet = ProtocolV2.buildStatePacket(
+            items = items,
+            page = 1,
+            pageSize = 3,
+            maxBytes = 300,
+        )
+        val pageItems = packet.getJSONArray("items")
+        assertEquals("collapsed to placeholder", 1, pageItems.length())
+        assertEquals("placeholder acts empty", 0, pageItems.getJSONObject(0).getJSONArray("acts").length())
+        assertTrue("placeholder trunc", pageItems.getJSONObject(0).getBoolean("trunc"))
+        assertTrue("hasMore", packet.getBoolean("hasMore"))
+        assertTrue("budget", ProtocolV2.jsJsonUtf8Length(packet) <= 300)
+    }
+
+    @Test
     fun stateVectorsMatch() {
         val vectors = TestFixtures.jsonObject("protocol-v2-vectors.json").getJSONArray("state")
         for (index in 0 until vectors.length()) {

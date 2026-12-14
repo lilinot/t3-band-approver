@@ -36,9 +36,18 @@ const REASON_NOTES = {
   destructive_command: "高危破坏性命令",
   whitelisted_read_only: "只读白名单命令",
   non_command_kind: "非只读命令需手机处理",
+  unsafe_character: "包含控制符或特殊展开字符",
+  path_command: "禁止使用带路径前缀的可执行文件",
 };
 
-const SHELL_METACHAR_RE = /[;|&<>`]|\$\(|[\r\n\t]/;
+const SHELL_METACHAR_RE = /[;|&<>`$]|[\r\n\t]/;
+
+// Hard, pre-whitelist rejections. These run before any allow-list match so a
+// crafted token can never reach an executable even if a future allow-list entry
+// looks similar.
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/;
+const BIDI_CONTROL_RE = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+const SHELL_SPECIAL_RE = /[(){}%*?~]/;
 
 const ENCODED_OR_DYNAMIC_RULES = [
   { re: /(?:^|\s)-enc(?:odedcommand)?(?=\s|=|$)/i, code: "encoded_command" },
@@ -196,64 +205,197 @@ function programName(raw) {
   return base.replace(/\.(?:exe|cmd|bat)$/i, "");
 }
 
-function hasUnsafeGitOutputFlag(args) {
-  return args.some((arg) => /^--output(?:=|$)/i.test(arg));
+const GIT_STATUS_FLAGS = new Set([
+  "-s",
+  "--short",
+  "-b",
+  "--branch",
+  "--porcelain",
+  "-u",
+  "--untracked-files",
+  "--ignored",
+]);
+const GIT_DIFF_FLAGS = new Set([
+  "--stat",
+  "--name-only",
+  "--name-status",
+  "--cached",
+  "--staged",
+  "--shortstat",
+  "--numstat",
+]);
+const GIT_LOG_FLAGS = new Set(["--oneline", "--stat", "--graph", "--decorate"]);
+const GIT_BRANCH_FLAGS = new Set([
+  "--list",
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--show-current",
+  "--merged",
+  "--no-merged",
+]);
+const GIT_SHOW_FLAGS = new Set(["--stat", "--name-only", "--name-status", "--oneline"]);
+const GIT_REV_PARSE_FLAGS = new Set([
+  "--abbrev-ref",
+  "--short",
+  "--show-toplevel",
+  "--is-inside-work-tree",
+  "HEAD",
+]);
+const LS_FLAGS = new Set(["-l", "-a", "-la", "-al", "-h"]);
+
+function isSafePathToken(token) {
+  if (typeof token !== "string" || token.length === 0) return false;
+  if (token.startsWith("-")) return false;
+  return !SENSITIVE_PATH_RE.test(token);
+}
+
+function gitStatusAllowed(args) {
+  for (const arg of args) {
+    if (GIT_STATUS_FLAGS.has(arg)) continue;
+    if (!arg.startsWith("-") && isSafePathToken(arg)) continue;
+    return false;
+  }
+  return true;
+}
+
+function gitDiffAllowed(args) {
+  for (const arg of args) {
+    if (GIT_DIFF_FLAGS.has(arg)) continue;
+    if (!arg.startsWith("-") && isSafePathToken(arg)) continue;
+    return false;
+  }
+  return true;
+}
+
+function gitLogAllowed(args) {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index];
+    if (arg === "-n") {
+      if (!/^\d+$/.test(args[index + 1] || "")) return false;
+      index += 2;
+      continue;
+    }
+    if (/^-\d+$/.test(arg) || /^--max-count=\d+$/.test(arg)) {
+      index += 1;
+      continue;
+    }
+    if (GIT_LOG_FLAGS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!arg.startsWith("-") && isSafePathToken(arg)) {
+      index += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function gitBranchAllowed(args) {
+  // `git branch review-demo` creates a branch. Positional args are never allowed.
+  return args.every((arg) => GIT_BRANCH_FLAGS.has(arg));
+}
+
+function gitShowAllowed(args) {
+  let refs = 0;
+  for (const arg of args) {
+    if (GIT_SHOW_FLAGS.has(arg)) continue;
+    if (arg.startsWith("-")) return false;
+    if (!isSafePathToken(arg)) return false;
+    refs += 1;
+    if (refs > 1) return false;
+  }
+  return true;
+}
+
+function gitRevParseAllowed(args) {
+  return args.length > 0 && args.every((arg) => GIT_REV_PARSE_FLAGS.has(arg));
+}
+
+function ghAllowed(rest) {
+  if (rest.length === 1 && rest[0] === "status") return true;
+  if (rest[0] !== "run") return false;
+  if (rest[1] === "list") {
+    let index = 2;
+    while (index < rest.length) {
+      const arg = rest[index];
+      if ((arg === "--limit" || arg === "-L") && /^\d+$/.test(rest[index + 1] || "")) {
+        index += 2;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  if (rest[1] === "view") {
+    return rest.length === 3 && /^\d+$/.test(rest[2]);
+  }
+  return false;
+}
+
+function lsAllowed(args) {
+  for (const arg of args) {
+    if (LS_FLAGS.has(arg)) continue;
+    if (!arg.startsWith("-") && isSafePathToken(arg)) continue;
+    return false;
+  }
+  return true;
 }
 
 function isWhitelistedCommand(args) {
   if (!Array.isArray(args) || args.length === 0) return false;
-  const program = programName(args[0]);
+  const rawProgram = String(args[0] || "");
+  if (rawProgram.includes("/") || rawProgram.includes("\\")) return false;
+  const program = programName(rawProgram);
   const rest = args.slice(1);
 
   if (program === "git") {
     const sub = String(rest[0] || "").toLowerCase();
     const subArgs = rest.slice(1);
-    if (["status", "diff", "log", "show", "rev-parse"].includes(sub)) {
-      return !hasUnsafeGitOutputFlag(subArgs);
+    switch (sub) {
+      case "status":
+        return gitStatusAllowed(subArgs);
+      case "diff":
+        return gitDiffAllowed(subArgs);
+      case "log":
+        return gitLogAllowed(subArgs);
+      case "branch":
+        return gitBranchAllowed(subArgs);
+      case "show":
+        return gitShowAllowed(subArgs);
+      case "rev-parse":
+        return gitRevParseAllowed(subArgs);
+      case "remote":
+        return subArgs.length === 0 || (subArgs.length === 1 && /^(?:-v|--verbose)$/i.test(subArgs[0]));
+      default:
+        return false;
     }
-    if (sub === "branch") {
-      const destructive = subArgs.some(
-        (arg) =>
-          /^-[a-zA-Z]*[dDmMf][a-zA-Z]*$/.test(arg) ||
-          /^--(?:delete|move|force)$/i.test(arg),
-      );
-      return !destructive && !hasUnsafeGitOutputFlag(subArgs);
-    }
-    if (sub === "remote") {
-      return subArgs.length === 1 && /^(?:-v|--verbose)$/i.test(subArgs[0]);
-    }
-    return false;
   }
 
   if (program === "node") {
-    return (
-      (rest[0] === "--test") ||
-      (rest.length === 1 && (rest[0] === "-v" || rest[0] === "--version"))
-    );
+    return rest.length === 1 && (rest[0] === "-v" || rest[0] === "--version");
   }
 
-  if (program === "npm") {
-    return (
-      (rest.length === 1 && rest[0] === "test") ||
-      (rest.length === 2 && rest[0] === "run" && rest[1] === "test")
-    );
-  }
-
-  if (program === "pnpm") return rest.length === 1 && rest[0] === "test";
-  if (program === "pytest") return true;
-  if (program === "cargo") return rest.length >= 1 && (rest[0] === "test" || rest[0] === "check");
-  if (program === "go") return rest.length >= 1 && rest[0] === "test";
-
-  if (program === "gh") {
-    if (rest.length === 1 && rest[0] === "status") return true;
-    if (rest.length >= 2 && rest[0] === "run" && (rest[1] === "list" || rest[1] === "view")) {
-      return true;
-    }
-    return false;
-  }
-
-  if (["ls", "dir", "pwd", "whoami", "echo"].includes(program)) return true;
+  if (program === "gh") return ghAllowed(rest);
+  if (program === "pwd" || program === "whoami") return rest.length === 0;
+  if (program === "ls" || program === "dir") return lsAllowed(rest);
   return false;
+}
+
+function detectHardReject(rawPrompt, rawHaystack, args) {
+  if (CONTROL_CHAR_RE.test(rawHaystack) || BIDI_CONTROL_RE.test(rawHaystack)) {
+    return "unsafe_character";
+  }
+  if (SHELL_SPECIAL_RE.test(rawPrompt)) return "unsafe_character";
+  const program = String(args[0] || "");
+  if (program.includes("/") || program.includes("\\")) return "path_command";
+  return null;
 }
 
 function detectDangerousFeatures(haystack) {
@@ -346,6 +488,11 @@ export function assessApprovalRisk(request, _policy = {}) {
   const tokenized = tokenizeCommand(prompt);
   if (!tokenized.ok) {
     return result("high", false, [tokenized.code], false);
+  }
+
+  const hardReject = detectHardReject(rawPrompt, rawHaystack, tokenized.args);
+  if (hardReject) {
+    return result("high", false, [hardReject], false);
   }
 
   if (isWhitelistedCommand(tokenized.args)) {

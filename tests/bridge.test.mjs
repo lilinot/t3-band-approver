@@ -143,7 +143,7 @@ test("bridge enriches details, enforces acts, and dispatches only explicit decis
     sendFrame(bridge, projectionFrame(
       request.id,
       danger ? "req_danger" : "req_safe",
-      danger ? "rm -rf ./production-db" : "npm test",
+      danger ? "rm -rf ./production-db" : "git status --short",
       "command",
       danger ? "Clean directory" : "Verify test suite",
     ));
@@ -151,7 +151,7 @@ test("bridge enriches details, enforces acts, and dispatches only explicit decis
 
   const state = lastState(watchPackets);
   assert.equal(state.total, 2);
-  assert.equal(state.items[0].p, "npm test");
+  assert.equal(state.items[0].p, "git status --short");
   assert.equal(state.items[0].risk, "low");
   assert.deepEqual(state.items[0].acts, ["accept", "decline"]);
   assert.equal(state.items[1].p, "rm -rf ./production-db");
@@ -289,4 +289,27 @@ test("bridge paginates the watch state and keeps the total phone-owned", () => {
   assert.equal(page3.total, 7);
   assert.equal(page3.hasMore, false);
   assert.equal(page3.items.length, 1);
+});
+
+test("syncedAt keeps refreshing while the link stays online", () => {
+  const { bridge, frames, watchPackets } = createBridge();
+  assert.equal(bridge.connect(), true);
+  const shellSubId = frames[0].id;
+  sendFrame(bridge, snapshotFrame(shellSubId, []));
+  assert.equal(bridge.firstSnapshotSeen, true);
+
+  // Pretend the last confirmation was over a minute ago: a live push must
+  // refresh syncedAt instead of leaving the band locked out of approving.
+  const stale = Date.now() - 61_000;
+  bridge.syncedAt = stale;
+  bridge.pushStateToWatch();
+  const pushed = lastState(watchPackets);
+  assert.equal(pushed.online, true);
+  assert.ok(pushed.syncedAt > stale, "state push refreshes syncedAt while online");
+
+  // A server PING is proof of life too.
+  bridge.syncedAt = stale;
+  sendFrame(bridge, { _tag: "Ping" });
+  assert.ok(bridge.syncedAt > stale, "server activity refreshes syncedAt");
+  assert.equal(lastState(watchPackets).online, true);
 });

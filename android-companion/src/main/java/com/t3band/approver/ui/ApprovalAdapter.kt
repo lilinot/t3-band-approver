@@ -17,7 +17,8 @@ import org.json.JSONObject
  * authoritative approver, so every item can be accepted or rejected here.
  */
 class ApprovalAdapter(
-    private val onDecision: (PendingApproval, String) -> Unit,
+    private val revisionOf: (PendingApproval) -> String,
+    private val onDecision: (PendingApproval, String, String) -> Unit,
 ) : RecyclerView.Adapter<ApprovalAdapter.Holder>() {
 
     private val items = mutableListOf<PendingApproval>()
@@ -50,6 +51,9 @@ class ApprovalAdapter(
 
         fun bind(item: PendingApproval) {
             val assessment = assess(item)
+            // Bind the revision shown to the user; the decision is rejected
+            // server-side if the request changed before the tap lands (TOCTOU).
+            val rev = revisionOf(item)
             threadTitle.text = item.threadTitle.ifBlank { "未命名线程" }
             prompt.text = item.prompt.ifBlank { "（无请求内容）" }
 
@@ -70,8 +74,8 @@ class ApprovalAdapter(
             riskBadge.text = label
             riskBadge.setTextColor(ContextCompat.getColor(itemView.context, colorRes))
 
-            approve.setOnClickListener { onDecision(item, "accept") }
-            reject.setOnClickListener { onDecision(item, "decline") }
+            approve.setOnClickListener { onDecision(item, "accept", rev) }
+            reject.setOnClickListener { onDecision(item, "decline", rev) }
         }
 
         private fun assess(item: PendingApproval): SafetyPolicy.Assessment {

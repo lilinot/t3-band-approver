@@ -38,7 +38,7 @@ jobs:
         run: npm test
 
   test-android:
-    name: Kotlin JVM unit tests (117 + 40 vectors)
+    name: Kotlin JVM unit tests (126 safety + 40 protocol vectors)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,10 +69,6 @@ jobs:
     name: Build signed APK + RPK pair
     needs: [ test-node, test-android ]
     runs-on: ubuntu-latest
-    env:
-      SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
-      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
-      SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -101,10 +97,25 @@ jobs:
       - name: Install watch-app dependencies
         run: npm --prefix watch-app ci --no-audit --no-fund
       - name: Resolve signing material (persistent or ephemeral)
+        # Signing secrets are scoped to this step only, so `npm ci` and every
+        # other build step never see them in the environment.
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p watch-app/sign/release watch-app/sign/debug
+          mkdir -p watch-app/sign/release
+          have_keystore=0; have_password=0; have_alias=0
+          [ -n "${SIGNING_KEYSTORE_B64:-}" ] && have_keystore=1
+          [ -n "${SIGNING_PASSWORD:-}" ] && have_password=1
+          [ -n "${SIGNING_ALIAS:-}" ] && have_alias=1
+          provided=$((have_keystore + have_password + have_alias))
+          if [ "$provided" -ne 0 ] && [ "$provided" -ne 3 ]; then
+            echo "Signing secrets are partially configured: provide all of SIGNING_KEYSTORE_B64, SIGNING_PASSWORD and SIGNING_ALIAS, or none of them." >&2
+            exit 1
+          fi
           if [ -n "${SIGNING_KEYSTORE_B64:-}" ] && [ -n "${SIGNING_PASSWORD:-}" ] && [ -n "${SIGNING_ALIAS:-}" ]; then
             mode='release-persistent'
             printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/companion.p12"
@@ -126,6 +137,7 @@ jobs:
             SIGNING_PASSWORD="$(openssl rand -hex 24)"
             SIGNING_ALIAS='companion'
             export SIGNING_PASSWORD SIGNING_ALIAS
+            echo "::add-mask::$SIGNING_PASSWORD"
             openssl req -newkey rsa:2048 -nodes -x509 -sha256 -days 3650 \
               -keyout watch-app/sign/release/private.pem \
               -out watch-app/sign/release/certificate.pem \
@@ -136,8 +148,6 @@ jobs:
               -out "$RUNNER_TEMP/companion.p12" \
               -name "$SIGNING_ALIAS" -passout env:SIGNING_PASSWORD
           fi
-          cp watch-app/sign/release/private.pem watch-app/sign/debug/private.pem
-          cp watch-app/sign/release/certificate.pem watch-app/sign/debug/certificate.pem
           {
             echo "SIGNING_MODE=$mode"
             echo "SIGNING_PASSWORD=$SIGNING_PASSWORD"
@@ -196,6 +206,13 @@ jobs:
             echo "cert_sha256=$apk_cert"
           } > "$out/cert-sha256.txt"
           cat "$out/cert-sha256.txt"
+      - name: Clean up temporary signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/companion.p12" "$RUNNER_TEMP/private-raw.pem" "$RUNNER_TEMP/cert-raw.pem"
+          find watch-app/sign -type f \( -name '*.pem' -o -name '*.p12' \) -delete 2>/dev/null || true
+          find "$RUNNER_TEMP" -maxdepth 1 -type f \( -name '*.pem' -o -name '*.p12' \) -delete 2>/dev/null || true
       - name: Upload signed pair
         uses: actions/upload-artifact@v4
         with:

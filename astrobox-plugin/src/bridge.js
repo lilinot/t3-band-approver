@@ -77,6 +77,12 @@ export class T3BandBridge {
         this.firstSnapshotSeen = true;
         this.syncedAt = Date.now();
       },
+      // Any server-originated activity (snapshot, thread.updated, Pong, a
+      // successful refresh) proves the link is live; keep syncedAt moving so a
+      // long-lived session never looks stale to the band.
+      onServerActivity: () => {
+        this.syncedAt = Date.now();
+      },
       onLog: (m) => this._log(m),
     });
   }
@@ -448,6 +454,11 @@ export class T3BandBridge {
     const items = precomputedItems ?? this.getEnrichedApprovals();
     const targetPage = typeof page === "number" ? page : this.watchPage;
     this.watchPage = targetPage;
+    // Mirror the Kotlin coordinator: a live link keeps syncedAt fresh on every
+    // push, while hasFirstSnapshot only marks the initial online transition.
+    if (this.wsConnected && this.firstSnapshotSeen) {
+      this.syncedAt = Date.now();
+    }
     const packet = buildStatePacket({
       online: this.wsConnected && this.firstSnapshotSeen,
       syncedAt: this.syncedAt,

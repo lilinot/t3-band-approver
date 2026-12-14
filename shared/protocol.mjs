@@ -16,7 +16,8 @@ export const MAX_STATE_BYTES = 1500;
 export const MAX_TITLE_LEN = 28;
 export const MAX_SUMMARY_LEN = 180;
 export const MAX_REASON_LEN = 80;
-export const MAX_ID_BYTES = 64;
+export const MAX_ID_BYTES = 24;
+export const MAX_KIND_LEN = 24;
 export const MAX_PAGE_SIZE = 8;
 export const DEFAULT_PAGE_SIZE = 3;
 
@@ -186,8 +187,9 @@ function truncateUtf8(value, maxBytes, ellipsis = "…") {
 
 /**
  * Stable, replay-safe short key for an id/tid. Long values are mapped to a
- * deterministic 17-byte `~<15 hex>` key; the bridge resolves it back by
- * recomputing the same mapping for the current pending items.
+ * deterministic bounded `~<23 hex>` key (24 UTF-8 bytes by default); the
+ * bridge resolves it back by recomputing the same mapping for the current
+ * pending items.
  */
 export function compactKey(value, maxBytes = MAX_ID_BYTES) {
   const text = String(value ?? "");
@@ -238,7 +240,7 @@ export function compactApprovalItem(item) {
     MAX_TITLE_LEN,
   );
   const reason = truncateText(String(source.reason ?? source.r ?? ""), MAX_REASON_LEN);
-  const kind = String(source.requestKind ?? source.k ?? "permission");
+  const kind = truncateText(String(source.requestKind ?? source.k ?? "permission"), MAX_KIND_LEN);
   const risk = normalizeRisk(source.risk);
   const truncated =
     promptInfo.truncated ||
@@ -301,7 +303,7 @@ function placeholderFor(item) {
     r: "",
     risk: compact.risk,
     riskNote: "",
-    acts: ["decline"],
+    acts: [],
     ts: compact.ts,
   };
 }
@@ -336,7 +338,7 @@ export function buildStatePacket({
     pageItems = [placeholderFor(allItems[0])];
   }
 
-  const base = {
+  const baseFields = {
     v: PROTOCOL_VERSION,
     t: "state",
     online: Boolean(online),
@@ -345,22 +347,37 @@ export function buildStatePacket({
     page: currentPage,
     pageSize: size,
     total,
-    hasMore: currentPage * size < total,
   };
-  if (env) base.env = truncateText(String(env), 20);
-  if (err) base.err = truncateText(String(err), 60);
 
-  let packet = { ...base, items: pageItems };
+  // hasMore is derived from how many items this page actually returns, so a
+  // budget-forced placeholder (fewer items than the page slice) still signals
+  // that more pending approvals remain. Key order is kept identical to the
+  // on-wire contract: hasMore before optional env/err and items.
+  const packetFor = (items) => {
+    const packet = { ...baseFields, hasMore: offset + items.length < total };
+    if (env) packet.env = truncateText(String(env), 20);
+    if (err) packet.err = truncateText(String(err), 60);
+    packet.items = items;
+    return packet;
+  };
+
+  let packet = packetFor(pageItems);
   if (utf8Length(JSON.stringify(packet)) <= maxBytes) return packet;
 
   for (let level = 1; level <= 3; level += 1) {
     pageItems = pageItems.map((item) => shrinkItem(item, level));
-    packet = { ...base, items: pageItems };
+    packet = packetFor(pageItems);
     if (utf8Length(JSON.stringify(packet)) <= maxBytes) return packet;
   }
 
   pageItems = [placeholderFor(allItems[offset] ?? allItems[0])];
-  packet = { ...base, items: pageItems };
+  packet = packetFor(pageItems);
+  // Hard budget invariant: never hand the band a page above its byte ceiling.
+  if (utf8Length(JSON.stringify(packet)) > maxBytes) {
+    throw new RangeError(
+      `state packet exceeds budget: ${utf8Length(JSON.stringify(packet))} > ${maxBytes}`,
+    );
+  }
   return packet;
 }
 

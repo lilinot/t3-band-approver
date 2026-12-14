@@ -20,7 +20,8 @@ object ProtocolV2 {
     const val MAX_TITLE_LEN = 28
     const val MAX_SUMMARY_LEN = 180
     const val MAX_REASON_LEN = 80
-    const val MAX_ID_BYTES = 64
+    const val MAX_ID_BYTES = 24
+    const val MAX_KIND_LEN = 24
     const val MAX_PAGE_SIZE = 8
     const val DEFAULT_PAGE_SIZE = 3
 
@@ -259,8 +260,9 @@ object ProtocolV2 {
     fun truncateText(value: String?, maxLen: Int): String = truncateTextInfo(value, maxLen).text
 
     /**
-     * Stable, replay-safe short key for an id/tid. Long values become
-     * `~<15 hex>` and are resolved back by recomputing the same mapping.
+     * Stable, replay-safe short key for an id/tid. Long values become a
+     * bounded `~<23 hex>` key and are resolved back by recomputing the same
+     * mapping for the current pending items.
      */
     fun compactKey(value: Any?, maxBytes: Int = MAX_ID_BYTES): String {
         val text = jsString(value)
@@ -316,7 +318,7 @@ object ProtocolV2 {
             MAX_TITLE_LEN,
         )
         val reason = truncateText(jsString(firstNonNull(source, "reason", "r")), MAX_REASON_LEN)
-        val kind = jsString(firstNonNull(source, "requestKind", "k") ?: "permission")
+        val kind = truncateText(jsString(firstNonNull(source, "requestKind", "k") ?: "permission"), MAX_KIND_LEN)
         val risk = normalizeRisk(rawValue(source, "risk"))
         val truncated = promptInfo.truncated ||
             rawValue(source, "truncated") == true ||
@@ -407,7 +409,7 @@ object ProtocolV2 {
         placeholder.put("r", "")
         placeholder.put("risk", compact.optString("risk"))
         placeholder.put("riskNote", "")
-        placeholder.put("acts", JSONArray(listOf("decline")))
+        placeholder.put("acts", JSONArray())
         placeholder.put("ts", compact.optLong("ts"))
         return placeholder
     }
@@ -456,22 +458,35 @@ object ProtocolV2 {
         base.put("page", currentPage)
         base.put("pageSize", size)
         base.put("total", total)
-        base.put("hasMore", currentPage * size < total)
-        if (env.isNotEmpty()) base.put("env", truncateText(env, 20))
-        if (err.isNotEmpty()) base.put("err", truncateText(err, 60))
 
-        var packet = withItems(base, pageItems)
+        // hasMore reflects the number of items this page actually returns, so a
+        // budget-forced placeholder still signals remaining approvals. Key order
+        // stays on-wire identical: hasMore before optional env/err and items.
+        fun packetFor(items: List<JSONObject>): JSONObject {
+            val packet = copyObject(base)
+            packet.put("hasMore", offset + items.size < total)
+            if (env.isNotEmpty()) packet.put("env", truncateText(env, 20))
+            if (err.isNotEmpty()) packet.put("err", truncateText(err, 60))
+            return withItems(packet, items)
+        }
+
+        var packet = packetFor(pageItems)
         if (jsJsonUtf8Length(packet) <= maxBytes) return packet
 
         for (level in 1..3) {
             pageItems = pageItems.map { shrinkItem(it, level) }.toMutableList()
-            packet = withItems(base, pageItems)
+            packet = packetFor(pageItems)
             if (jsJsonUtf8Length(packet) <= maxBytes) return packet
         }
 
         val fallback = if (items.isNotEmpty()) items[if (offset < items.size) offset else 0] else JSONObject()
         pageItems = mutableListOf(placeholderFor(fallback))
-        return withItems(base, pageItems)
+        packet = packetFor(pageItems)
+        // Hard budget invariant: never hand the band a page above its byte ceiling.
+        require(jsJsonUtf8Length(packet) <= maxBytes) {
+            "state packet exceeds budget: ${jsJsonUtf8Length(packet)} > $maxBytes"
+        }
+        return packet
     }
 
     /** Build one phone -> band acknowledgement. `status` is a strict enum. */

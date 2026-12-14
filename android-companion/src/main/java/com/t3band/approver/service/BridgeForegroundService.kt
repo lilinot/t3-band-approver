@@ -49,6 +49,7 @@ class BridgeForegroundService : Service(), CompanionRuntime.Listener {
             ACTION_STOP -> {
                 CompanionRuntime.stop()
                 running = false
+                CompanionRuntime.isServiceRunning = false
                 broadcastStatus()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -57,7 +58,29 @@ class BridgeForegroundService : Service(), CompanionRuntime.Listener {
 
             else -> {
                 running = true
-                startForegroundCompat(buildNotification())
+                CompanionRuntime.isServiceRunning = true
+                val foregroundStarted = try {
+                    startForegroundCompat(buildNotification())
+                    true
+                } catch (error: Exception) {
+                    CompanionRuntime.log("启动前台服务失败: ${error.message}")
+                    false
+                }
+                if (!foregroundStarted) {
+                    // Never leave a half-started service behind: tear down the
+                    // runtime and stop without asking Android to restart us.
+                    CompanionRuntime.stop()
+                    running = false
+                    CompanionRuntime.isServiceRunning = false
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {
+                        // ignore: we are already shutting down
+                    }
+                    broadcastStatus()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 CompanionRuntime.start()
                 broadcastStatus()
             }
@@ -65,11 +88,27 @@ class BridgeForegroundService : Service(), CompanionRuntime.Listener {
         return START_STICKY
     }
 
+    /**
+     * Android 15+ dataSync timeout. The OS will stop the FGS if we do not, so
+     * disconnect, drop the notification and stop ourselves immediately.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        CompanionRuntime.log("前台服务超时（type=$fgsType），已断开 T3 连接")
+        CompanionRuntime.stop()
+        running = false
+        CompanionRuntime.isServiceRunning = false
+        broadcastStatus()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        CompanionRuntime.stop()
         CompanionRuntime.removeListener(this)
         running = false
+        CompanionRuntime.isServiceRunning = false
         broadcastStatus()
         super.onDestroy()
     }

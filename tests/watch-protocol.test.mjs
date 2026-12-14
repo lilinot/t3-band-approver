@@ -299,6 +299,45 @@ test("confirmation submits rev and opId and only the matching ack unlocks", () =
   assert.equal(view.bannerText, "仅手机");
 });
 
+test("out-of-order state packets are dropped by seq", () => {
+  const { view } = createHarness();
+  view.handleState(statePacket([makeItem()], { seq: 5 }));
+  assert.equal(view.seq, 5);
+  assert.equal(view.items.length, 1);
+
+  // A delayed, older packet must not roll the UI back.
+  view.handleState(statePacket([], { seq: 4 }));
+  assert.equal(view.seq, 5);
+  assert.equal(view.items.length, 1);
+
+  view.handleState(statePacket([], { seq: 6 }));
+  assert.equal(view.seq, 6);
+  assert.equal(view.items.length, 0);
+});
+
+test("acks with a stale revision are ignored", () => {
+  const { view, sent } = createHarness();
+  const item = makeItem();
+  view.items = [item];
+  view.currentIndex = 0;
+  view.t3Online = true;
+  view.syncedAt = view.nowMs = 1_800_000_000_000;
+  view.conn = { send: (message) => sent.push(message.data) };
+
+  view.onTapAccept();
+  view.confirmSubmit();
+  const pending = view.pendingOpId;
+  assert.equal(view.submitting, true);
+
+  view.handleAck({
+    v: 2, t: "ack", id: "r1", rev: "ffffffffffffffff", opId: pending.opId, status: "applied",
+  });
+  assert.equal(view.submitting, true, "ack for another revision must not unlock");
+
+  view.handleAck({ v: 2, t: "ack", id: "r1", rev: item.rev, opId: pending.opId, status: "applied" });
+  assert.equal(view.submitting, false);
+});
+
 test("submit timeout clears the lock and reports it", () => {
   const { view, timeouts } = createHarness();
   const item = makeItem({ acts: ["decline"] });

@@ -172,3 +172,80 @@ test("a roots payload that still carries threads is a real snapshot", () => {
   assert.equal(client.getPendingApprovals()[0].requestId, "req_live");
   assert.equal(snapshots(), 1);
 });
+
+test("composite (threadId, requestId) keys keep same requestId isolated across threads", () => {
+  const { client, frames, subscription } = startClient();
+  const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
+  const chunk = (...values) => send({ _tag: "Chunk", requestId: subscription, values });
+  const projectionFor = (threadId) =>
+    frames
+      .filter((f) => f.tag === "orchestration.getThreadProjection" && f.payload?.threadId === threadId)
+      .at(-1)?.id;
+  const resolve = (requestId, prompt) =>
+    send({ _tag: "Exit", requestId, exit: { _tag: "Success", value: {
+      runtimeRequests: [],
+      visibleTurnItems: [{ item: { type: "approval_request", requestId: "req_dup", requestKind: "command", prompt } }],
+      turnItems: [],
+    } } });
+
+  chunk({ kind: "snapshot", snapshot: { threads: [
+    { id: "thr_a", title: "A", pendingRuntimeRequest: { id: "req_dup", kind: "command" } },
+    { id: "thr_b", title: "B", pendingRuntimeRequest: { id: "req_dup", kind: "command" } },
+  ] } });
+  const projA = projectionFor("thr_a");
+  const projB = projectionFor("thr_b");
+  assert.notEqual(projA, projB);
+
+  resolve(projA, "prompt for A");
+  resolve(projB, "prompt for B");
+
+  const byThread = Object.fromEntries(client.getPendingApprovals().map((a) => [a.threadId, a.prompt]));
+  assert.equal(byThread.thr_a, "prompt for A");
+  assert.equal(byThread.thr_b, "prompt for B");
+});
+
+test("userOnly is the strict OR of pending, detail and user_input kind", () => {
+  const { client, frames, subscription } = startClient();
+  const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
+  const chunk = (...values) => send({ _tag: "Chunk", requestId: subscription, values });
+  const projectionFor = (threadId) =>
+    frames
+      .filter((f) => f.tag === "orchestration.getThreadProjection" && f.payload?.threadId === threadId)
+      .at(-1)?.id;
+  const resolveUserOnly = (requestId, requestKind) =>
+    send({ _tag: "Exit", requestId, exit: { _tag: "Success", value: {
+      runtimeRequests: [],
+      visibleTurnItems: [{ item: { type: "approval_request", requestId: "req_x", requestKind, userOnly: true } }],
+      turnItems: [],
+    } } });
+
+  chunk({ kind: "snapshot", snapshot: { threads: [
+    { id: "thr_pending", pendingRuntimeRequest: { id: "req_x", kind: "command", userOnly: true } },
+    { id: "thr_detail", pendingRuntimeRequest: { id: "req_x", kind: "command" } },
+    { id: "thr_kind", pendingRuntimeRequest: { id: "req_x", kind: "user_input" } },
+  ] } });
+  resolveUserOnly(projectionFor("thr_detail"), "command");
+  resolveUserOnly(projectionFor("thr_kind"), "command");
+
+  const byThread = Object.fromEntries(client.getPendingApprovals().map((a) => [a.threadId, a.userOnly]));
+  assert.equal(byThread.thr_pending, true);
+  assert.equal(byThread.thr_detail, true);
+  assert.equal(byThread.thr_kind, true);
+});
+
+test("a missing createdAt resolves to one stable timestamp across re-reads", () => {
+  const { client, subscription } = startClient();
+  const send = (frame) => client.handleTextFrame(JSON.stringify(frame));
+  const snapshot = () => send({ _tag: "Chunk", requestId: subscription, values: [{
+    kind: "snapshot",
+    snapshot: { threads: [{ id: "thr", pendingRuntimeRequest: { id: "req_no_ts", kind: "command" } }] },
+  }] });
+
+  snapshot();
+  const first = client.getPendingApprovals()[0].createdAtMs;
+  snapshot();
+  snapshot();
+  const third = client.getPendingApprovals()[0].createdAtMs;
+  assert.ok(Number.isFinite(first) && first > 0);
+  assert.equal(third, first);
+});

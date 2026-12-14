@@ -120,15 +120,15 @@
     }
   },
   {
-    "name": "allow node --test",
+    "name": "block node --test",
     "request": {
       "requestKind": "command",
       "prompt": "node --test tests/*.test.mjs"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
@@ -156,99 +156,99 @@
     }
   },
   {
-    "name": "allow npm test",
+    "name": "block npm test",
     "request": {
       "requestKind": "command",
       "prompt": "npm test"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow npm.cmd test",
+    "name": "block npm.cmd test",
     "request": {
       "requestKind": "command",
       "prompt": "npm.cmd test"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow npm run test",
+    "name": "block npm run test",
     "request": {
       "requestKind": "command",
       "prompt": "npm run test"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow pnpm test",
+    "name": "block pnpm test",
     "request": {
       "requestKind": "command",
       "prompt": "pnpm test"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow pytest",
+    "name": "block pytest",
     "request": {
       "requestKind": "command",
       "prompt": "pytest"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow cargo test",
+    "name": "block cargo test",
     "request": {
       "requestKind": "command",
       "prompt": "cargo test"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow cargo check",
+    "name": "block cargo check",
     "request": {
       "requestKind": "command",
       "prompt": "cargo check"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
-    "name": "allow go test",
+    "name": "block go test",
     "request": {
       "requestKind": "command",
       "prompt": "go test ./..."
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
@@ -336,15 +336,15 @@
     }
   },
   {
-    "name": "allow echo",
+    "name": "block echo",
     "request": {
       "requestKind": "command",
       "prompt": "echo hello"
     },
     "expect": {
-      "risk": "low",
-      "allowWatchApprove": true,
-      "blocked": false
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
     }
   },
   {
@@ -1399,6 +1399,114 @@
     "request": {
       "requestKind": "approval",
       "prompt": "approve?"
+    },
+    "expect": {
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git branch create",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git branch review-demo"
+    },
+    "expect": {
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block path prefixed git",
+    "request": {
+      "requestKind": "command",
+      "prompt": "./git status"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block absolute git path",
+    "request": {
+      "requestKind": "command",
+      "prompt": "/usr/bin/git status"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block windows path command",
+    "request": {
+      "requestKind": "command",
+      "prompt": "C:\\Windows\\System32\\git.exe status"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block echo subshell",
+    "request": {
+      "requestKind": "command",
+      "prompt": "echo (Get-Date)"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block bidi override",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git status ‮evil"
+    },
+    "expect": {
+      "risk": "high",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff output flag",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff --output=sample"
+    },
+    "expect": {
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block git diff ext-diff",
+    "request": {
+      "requestKind": "command",
+      "prompt": "git diff --ext-diff"
+    },
+    "expect": {
+      "risk": "medium",
+      "allowWatchApprove": false,
+      "blocked": true
+    }
+  },
+  {
+    "name": "block gh run view web",
+    "request": {
+      "requestKind": "command",
+      "prompt": "gh run view 123 --web"
     },
     "expect": {
       "risk": "medium",
